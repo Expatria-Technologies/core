@@ -61,6 +61,10 @@
 #error "MPG_MODE_PIN must be defined!"
 #endif
 
+#if I2C_STREAM_ENABLE && !defined(I2C_STROBE_PIN)
+#error "I2C_STREAM_ENABLE requires an I2C strobe (KPSTR) input, none is assigned by the driver/board map!"
+#endif
+
 #if KEYPAD_ENABLE == 1 && !defined(I2C_STROBE_PIN)
 #error Keypad plugin not supported!
 #elif I2C_STROBE_ENABLE && !defined(I2C_STROBE_PIN)
