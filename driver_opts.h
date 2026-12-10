@@ -159,12 +159,33 @@
 #endif
 #endif
 
+#ifndef I2C_STREAM_ENABLE
+#define I2C_STREAM_ENABLE   0 // 1: I2C device stream registered as the MPG stream, uses the I2C strobe input.
+#endif
+
+#if I2C_STREAM_ENABLE
+#if KEYPAD_ENABLE == 1
+#error "I2C_STREAM_ENABLE and the I2C keypad (KEYPAD_ENABLE 1) share the I2C strobe input!"
+#endif
+#ifdef I2C_STROBE_ENABLE
+#undef I2C_STROBE_ENABLE
+#endif
+#define I2C_STROBE_ENABLE 1
+#ifndef I2C_STREAM_ADDRESS
+#define I2C_STREAM_ADDRESS  0x4A
+#endif
+#endif
+
 #ifndef I2C_STROBE_ENABLE
 #define I2C_STROBE_ENABLE   0
 #endif
 
 #ifndef MPG_ENABLE
 #define MPG_ENABLE          0
+#endif
+
+#if I2C_STREAM_ENABLE && MPG_ENABLE
+#error "I2C_STREAM_ENABLE registers the I2C stream as the MPG stream, disable MPG_ENABLE!"
 #endif
 
 #if NO_OPTS_POST && MPG_ENABLE && !defined(MPG_STREAM)

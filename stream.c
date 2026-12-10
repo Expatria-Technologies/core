@@ -723,7 +723,7 @@ ISR_CODE bool ISR_FUNC(stream_mpg_check_enable)(uint8_t c)
 
 FLASHMEM bool stream_mpg_register (const io_stream_t *stream, bool rx_only, stream_write_char_ptr write_char)
 {
-    if(stream == NULL || !stream_is_uart(stream->type) || stream->disable_rx == NULL)
+    if(stream == NULL || !(stream_is_uart(stream->type) || stream->type == StreamType_I2C) || stream->disable_rx == NULL)
         return false;
 
 //    base.flags.is_up = On;
