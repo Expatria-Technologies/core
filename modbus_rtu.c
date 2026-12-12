@@ -180,8 +180,11 @@ static void modbus_poll (void *data)
 
                 if(packet->async) {
                     state = ModBus_Silent;
-                    if(packet->callbacks.on_rx_timeout)
+                    if(packet->callbacks.on_rx_timeout){
+                        spin_lock = false;
                         packet->callbacks.on_rx_timeout(0, packet->msg.context);
+                        spin_lock = true;
+                    }
                     packet = NULL;
                 } else if(stream.read() == packet->msg.adu[0] && (stream.read() & 0x80)) {
                     int32_t code = stream.read();
@@ -213,8 +216,11 @@ static void modbus_poll (void *data)
                         // CRC check error
                         stats.crc_errors++;
                         if((state = packet->async ? ModBus_Silent : ModBus_Exception) == ModBus_Silent) {
-                            if(packet->callbacks.on_rx_exception)
+                            if(packet->callbacks.on_rx_exception){
+                                spin_lock = false;
                                 packet->callbacks.on_rx_exception(ModBus_CRCError, packet->msg.context);
+                                spin_lock = true;
+                            }
                             packet = NULL;
                         }
                         silence_until = hal.get_elapsed_ticks() + silence_timeout;

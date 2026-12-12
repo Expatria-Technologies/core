@@ -69,6 +69,7 @@ typedef enum {
     NGCParam_lathe_radius_mode,
     NGCParam_spindle_on,
     NGCParam_spindle_cw,
+    NGCParam_spindle_rpm,
     NGCParam_mist,
     NGCParam_flood,
     NGCParam_speed_override,

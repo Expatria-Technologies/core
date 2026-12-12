@@ -420,6 +420,7 @@ PROGMEM static const ngc_named_ro_param_t ngc_named_ro_param[] = {
     { .name = "_lathe_radius_mode",   .id = NGCParam_lathe_radius_mode },
     { .name = "_spindle_on",          .id = NGCParam_spindle_on },
     { .name = "_spindle_cw",          .id = NGCParam_spindle_cw },
+    { .name = "_spindle_rpm",         .id = NGCParam_spindle_rpm },
     { .name = "_mist",                .id = NGCParam_mist },
     { .name = "_flood",               .id = NGCParam_flood },
     { .name = "_speed_override",      .id = NGCParam_speed_override },
@@ -571,6 +572,10 @@ FLASHMEM float ngc_named_param_get_by_id (ncg_name_param_id_t id)
         case NGCParam_spindle_cw:
             value = gc_spindle_get(0)->state.ccw ? 1.0f : 0.0f;
             break;
+
+        case NGCParam_spindle_rpm:
+            value = gc_spindle_get(0)->rpm;
+            break;            
 
         case NGCParam_mist:
             value = gc_state.modal.coolant.mist ? 1.0f : 0.0f;
