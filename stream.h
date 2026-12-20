@@ -86,6 +86,7 @@ typedef enum {
     StreamType_Telnet,
     StreamType_WebSocket,
     StreamType_Null,
+    StreamType_I2C,      //!< I2C device polled by grblHAL as I2C host, see stream_i2c.c
     StreamType_Undefined // for internal use only
 } stream_type_t;
 

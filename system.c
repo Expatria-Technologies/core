@@ -963,7 +963,7 @@ FLASHMEM const char *help_reboot (const char *cmd)
  */
 PROGMEM static const sys_command_t sys_commands[] = {
     { "G", output_parser_state, { .noargs = On, .allow_blocking = On, .allow_redirect = On }, { .str = "output parser state" } },
-    { "J", jog, {}, { .str = "$J=<gcode> - jog machine" } },
+    { "J", jog, {.allow_redirect = On}, { .str = "$J=<gcode> - jog machine" } },
     { "#", output_ngc_parameters, { .noargs = On, .allow_blocking = On, .allow_redirect = On }, {
         .str = "output offsets, tool table, probing and home position"
      ASCII_EOL "$#=<n> - output value for parameter <n>"

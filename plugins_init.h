@@ -121,6 +121,11 @@
     keypad_init();
 #endif
 
+#if I2C_STREAM_ENABLE
+    extern bool i2c_stream_init (void);
+    i2c_stream_init();
+#endif
+
 #if MACROS_ENABLE
     extern bool macros_init (void);
     macros_init();
