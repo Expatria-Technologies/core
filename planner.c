@@ -532,7 +532,7 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
 
     block->millimeters = convert_delta_vector_to_unit_vector(unit_vec);
 #if ENABLE_ACCELERATION_PROFILES // recalculate the acceleration limits when enabled.
-//    block->acceleration_factor = pl_data->acceleration_factor;
+    block->acceleration_factor = pl_data->acceleration_factor;
 #endif
 #if ENABLE_JERK_ACCELERATION
     if((block->condition.jerk = !(block->condition.jog_motion || block->condition.system_motion || block->spindle.state.synchronized))) {

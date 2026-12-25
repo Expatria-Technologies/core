@@ -99,7 +99,13 @@ static st_block_t st_hold_block;    // Copy of stepper block data for block put 
 typedef struct {
     float mm;    // Limit position measured from the end of the current block (mm), negative if beyond it.
     float speed; // Speed limit at that position (mm/min).
+    bool settle; // Acceleration has to be zero at that position, set when lower axis limits apply from there on.
 } jerk_limit_t;
+
+#define JERK_MAX_LIMITS 12 // Max number of speed limits tracked, if there are more a stop is planned at the last one.
+#define JERK_MAX_GROUPS 6  // Max number of consecutive groups of blocks with falling axis limits tracked.
+#define JERK_MM_TOLERANCE 1e-4f // Tolerance for meeting limits (mm).
+#define JERK_MIN_STEP (DT_SEGMENT * 1e-4f) // Shortest sub-step (min), ensures time always advances.
 #endif
 
 // Segment preparation data struct. Contains all the necessary information to compute new segments
@@ -113,6 +119,8 @@ DCRAM static struct {
     bool hold;                  // Feed hold stop point (hold_mm) is set.
     float accel;                // Acceleration at the end of the segment buffer (mm/min^2), negative when decelerating.
     float hold_mm;              // Feed hold stop point, measured from the end of the current block (mm).
+    float amax;                 // Acceleration limit used for the current block (mm/min^2).
+    float jmax;                 // Jerk limit used for the current block (mm/min^3).
     jerk_limit_t brake_limit;
 #endif
     float dt_remainder;
@@ -903,9 +911,16 @@ FLASHMEM void st_parking_restore_buffer (void)
 
 /* Jerk limited velocity profile.
    Speed ramps toward the block nominal speed with acceleration changing at most by jerk, and acceleration is carried
-   across block junctions. Before every sub-step the upcoming speed limits (next junction, the binding limit further
-   ahead in the planner buffer and feed hold) are checked; if a limit would become unreachable braking starts at the
-   exact point where it is needed and continues until the limit speed is reached.
+   across block junctions. A junction is a limit to be at or below, not a speed to settle at: braking harder for a
+   later, lower limit also meets the earlier ones. Hence only successively lower limits have to be tracked, and only up
+   to the distance needed to stop. Before every sub-step it is checked that all of them can still be met, if not braking
+   starts at the exact point where it is needed. Braking starts early enough to arrive at the limit speed, stopping short
+   of the limit may take less distance but is only a fallback.
+
+   That argument needs the same acceleration and jerk limit all the way, but these depend on the direction of motion.
+   They are therefore rounded down to a few levels derived from the axis settings, see jerk_level(). Where a block with
+   a lower level follows, its entry is limited to a speed from which the blocks after it can be handled at that level and
+   it is entered with zero acceleration. Blocks with a higher level do not need any special handling.
 */
 
 // Largest speed v >= v_other from which a jerk limited speed change (zero acceleration at both ends) reaches v_other
@@ -936,7 +951,7 @@ static float jerk_reach_speed (float v_other, float d, float amax, float jerk)
 }
 
 // Shortest distance to get from speed v with acceleration a (negative when decelerating) down to speed vt with zero
-// acceleration. Returns -1.0f if speed will not exceed vt.
+// acceleration, or below it if already decelerating too hard for that. Returns -1.0f if speed will not exceed vt.
 static float jerk_brake_distance (float v, float a, float vt, float amax, float jerk)
 {
     float t, d = 0.0f;
@@ -953,9 +968,10 @@ static float jerk_brake_distance (float v, float a, float vt, float amax, float 
 
     float a0 = -a, ap;
 
-    if(v - vt <= 0.5f * a0 * a0 / jerk) // Already has to ramp deceleration down.
-        ap = a0;
-    else {
+    if(v - vt <= 0.5f * a0 * a0 / jerk) { // Speed drops below vt while ramping deceleration down.
+        t = 2.0f * (v - vt) / (a0 + sqrtf(max(a0 * a0 - 2.0f * jerk * (v - vt), 0.0f)));
+        return d + t * (v - t * (0.5f * a0 - jerk * t * (1.0f / 6.0f)));
+    } else {
         ap = min(sqrtf(jerk * (v - vt) + 0.5f * a0 * a0), amax);
         t = (ap - a0) / jerk; // Ramp deceleration up to ap,
         d += t * (v - t * (0.5f * a0 + jerk * t * (1.0f / 6.0f)));
@@ -982,7 +998,7 @@ static float jerk_ramp (float v, float a, float vt, float dir, float *time_var, 
     }
 
     if(a_up <= 0.0f || u - 0.5f * (al + a_up) * *time_var - 0.5f * a_up * a_up / jerk >= 0.0f) {
-        if(al < amax && a_up == amax) // Ramp up or hold, end sub-step where max acceleration is reached.
+        if(al < amax * 0.99999f && a_up == amax) // Ramp up or hold, end sub-step where max acceleration is reached.
             *time_var = (amax - al) / jerk;
         return dir * a_up;
     }
@@ -994,7 +1010,7 @@ static float jerk_ramp (float v, float a, float vt, float dir, float *time_var, 
         return dir * ap;
     }
 
-    if(ap >= amax * 0.9999f && (t = (u - 0.5f * amax * amax / jerk) / amax) > 0.0f) { // hold max acceleration,
+    if(ap >= amax * 0.9999f && (t = (u - 0.5f * amax * amax / jerk) / amax) > JERK_MIN_STEP) { // hold max acceleration,
         if(t < *time_var)
             *time_var = t;
         return dir * amax;
@@ -1009,63 +1025,223 @@ static float jerk_ramp (float v, float a, float vt, float dir, float *time_var, 
     return 0.0f;
 }
 
-// Returns index of the first limit that can not be met after a step ending at speed v and acceleration a with mm_left
-// remaining in the block, -1 if all can be met.
-static int_fast8_t jerk_check_limits (float v, float a, float mm_left, jerk_limit_t *limit, uint_fast8_t n_limits)
+// Rounds an acceleration (or jerk) limit down to the nearest axis setting divided by a power of two, so that the many
+// slightly different limits of e.g. an arc end up as one.
+static float jerk_level (plan_block_t *block, bool jerk)
 {
-    while(n_limits--) {
-        if(jerk_brake_distance(v, a, limit[n_limits].speed, pl_block->max_acceleration, pl_block->jerk) > mm_left - limit[n_limits].mm + 1e-4f)
-            return n_limits;
-    }
+    uint_fast8_t idx = N_AXIS;
+    float limit = jerk ? block->jerk : block->max_acceleration;
+    float level = 0.0f, value;
 
-    return -1;
+    do {
+        idx--;
+        if((value = jerk ? settings.axis[idx].jerk : settings.axis[idx].acceleration) > 0.0f) {
+#if ENABLE_ACCELERATION_PROFILES
+            value *= block->acceleration_factor;
+#endif
+            while(value > limit * 1.0001f)
+                value *= 0.5f;
+            level = max(level, value);
+        }
+    } while(idx);
+
+    return level > 0.0f ? min(level, limit) : limit;
 }
 
-// Collects the speed limits ahead: the next junction, the binding limit further ahead in the planner buffer
-// (the buffer always ends at zero speed) and the feed hold stop point.
-static uint_fast8_t jerk_get_limits (jerk_limit_t *limit)
+// Distance covered while ramping acceleration a to zero.
+static float jerk_settle_distance (float v, float a, float jerk)
 {
-    uint_fast8_t n = 0;
-    float v = 0.0f, d = 0.0f, lim, amax = pl_block->max_acceleration, jerk = pl_block->jerk;
-    plan_block_t *block = sys.step_control.execute_sys_motion ? pl_block : plan_get_recent_block();
+    float t = fabsf(a) / jerk;
+
+    return t * (v + a * t * (1.0f / 3.0f));
+}
+
+// How a limit has to be met.
+typedef enum {
+    JerkMeet_Speed = 0, // Be at or below the limit speed, stopping before the limit is allowed.
+    JerkMeet_Settle,    // As above, and with zero acceleration if the limit requires it.
+    JerkMeet_Land,      // Arrive at the limit speed. Needs up to 9% more distance than stopping but does not lose the speed.
+} jerk_meet_t;
+
+// Returns true if a limit at distance d can be met from speed v and acceleration a.
+static bool jerk_can_meet (float v, float a, float d, jerk_limit_t *limit, jerk_meet_t how)
+{
+    bool speed_ok = jerk_brake_distance(v, a, limit->speed, prep.amax, prep.jmax) <= d,
+         settle_ok = how == JerkMeet_Speed || !limit->settle || (a <= 0.0f && v - 0.5f * a * a / prep.jmax > limit->speed) ||
+                      jerk_settle_distance(v, a, prep.jmax) <= d;
+
+    return (speed_ok && settle_ok) || (how != JerkMeet_Land && jerk_brake_distance(v, a, 0.0f, prep.amax, prep.jmax) <= d);
+}
+
+// Returns true if all limits can be met from speed v and acceleration a with mm_left remaining in the block.
+static bool jerk_check_limits (float v, float a, float mm_left, jerk_limit_t *limit, uint_fast8_t n_limits, jerk_meet_t how)
+{
+    while(n_limits--) {
+        if(!jerk_can_meet(v, a, mm_left - limit[n_limits].mm, &limit[n_limits], how))
+            return false;
+    }
+
+    return true;
+}
+
+// Acceleration at the end of a sub-step toward speed vt. When it is too late to land on vt the acceleration is ramped
+// to zero first. If brake is set speed is never increased toward vt.
+static float jerk_step (float v, float a, float vt, bool brake, float *time_var, bool *reached)
+{
+    float vs = v + 0.5f * a * fabsf(a) / prep.jmax, eps = vt * 1e-4f + 0.5f; // Speed when acceleration is ramped to zero.
+
+    *reached = false;
+
+    if(a != 0.0f && ((a > 0.0f && (brake || vs > vt + eps)) || (a < 0.0f && vs < vt - eps && (brake || v > vt)))) {
+        float t = fabsf(a) / prep.jmax;
+        if(t <= *time_var) {
+            *time_var = max(t, JERK_MIN_STEP);
+            return 0.0f;
+        }
+        return a > 0.0f ? a - prep.jmax * *time_var : a + prep.jmax * *time_var;
+    }
+
+    if(brake && v <= vt) { // Hold speed.
+        *reached = true;
+        *time_var = 0.0f;
+        return 0.0f;
+    }
+
+    return jerk_ramp(v, a, vt, v < vt ? 1.0f : -1.0f, time_var, reached, prep.amax, prep.jmax);
+}
+
+// Distance beyond which no limit can matter when moving at up to speed v. Slowing down may take up to 9% longer than
+// stopping, and acceleration may have to be ramped to zero first.
+static inline float jerk_horizon (float v, float amax, float jerk)
+{
+    return 1.09f * jerk_brake_distance(v, 0.0f, 0.0f, amax, jerk) + v * amax / jerk;
+}
+
+static inline float jerk_entry_speed (plan_block_t *block)
+{
+    return sqrtf(block->condition.jerk ? block->max_entry_speed_sqr : block->entry_speed_sqr);
+}
+
+// Collects the speed limits ahead: successively lower junction limits, the end of the buffer (zero speed), the entry to
+// blocks with lower axis limits or a trapezoidal profile and the feed hold stop point.
+static uint_fast8_t jerk_collect_limits (jerk_limit_t *limit, float amax, float jerk)
+{
+    struct {
+        plan_block_t *block;
+        float amax, jerk;
+    } group[JERK_MAX_GROUPS];
+
+    uint_fast8_t n = 0, g = 0, n_groups = 1;
+    float d, v, lim, horizon, end_speed = -1.0f;
+    plan_block_t *block = pl_block, *last = sys.step_control.execute_sys_motion ? pl_block : plan_get_recent_block();
+    plan_block_t *end = NULL; // Block following the last group.
 
     prep.maximum_speed = prep.target_feed = plan_compute_profile_nominal_speed(pl_block);
+    prep.amax = group[0].amax = amax;
+    prep.jmax = group[0].jerk = jerk;
+    group[0].block = pl_block;
 
-    // Scan back from the last block: keep the nearest limit that forces a slowdown and the distance to it.
-    // Trapezoidal (not jerk limited) blocks are entered at their planned entry speed.
-    while(block != pl_block) {
-        if(block->condition.jerk) {
-            d += block->millimeters;
-            amax = min(amax, block->max_acceleration);
-            jerk = min(jerk, block->jerk);
+    // Divide the blocks ahead into groups, a new group starts when acceleration or jerk has to be lowered.
+    d = 0.0f;
+    v = max(prep.maximum_speed, prep.current_speed);
+    horizon = pl_block->millimeters + jerk_horizon(v, prep.amax, prep.jmax);
+
+    while(true) {
+        if(block == last) {
+            end_speed = 0.0f;
+            break;
         }
-        lim = sqrtf(block->condition.jerk ? block->max_entry_speed_sqr : block->entry_speed_sqr);
-        if(!block->condition.jerk || (lim < jerk_reach_speed(v, d, amax, jerk) && lim < plan_compute_profile_nominal_speed(block->prev))) {
-            v = lim;
+        block = block->next;
+        if(d > horizon) // Nothing from here on can matter.
+            break;
+        if(!block->condition.jerk) { // Trapezoidal blocks are entered at their planned entry speed.
+            end = block;
+            end_speed = jerk_entry_speed(block);
+            break;
+        }
+        if(block->max_acceleration < group[g].amax * 0.9999f || block->jerk < group[g].jerk * 0.9999f) {
+            if(n_groups == JERK_MAX_GROUPS) {
+                end = block;
+                end_speed = 0.0f;
+                break;
+            }
+            g = n_groups++;
+            group[g].block = block;
+            group[g].amax = min(group[g - 1].amax, jerk_level(block, false));
+            group[g].jerk = min(group[g - 1].jerk, jerk_level(block, true));
             d = 0.0f;
+            horizon = jerk_horizon(jerk_entry_speed(block), group[g].amax, group[g].jerk);
         }
-        block = block->prev;
+        d += block->millimeters;
     }
 
-    if(v < prep.maximum_speed * 0.999999f) {
-        limit[n].mm = -d;
-        limit[n++].speed = v;
+    // Work back through the groups to find the speed each can be entered at.
+    while(g) {
+        amax = group[g].amax;
+        jerk = group[g].jerk;
+        block = group[g].block;
+        v = jerk_entry_speed(block);
+        horizon = jerk_horizon(v, amax, jerk);
+        d = 0.0f;
+        do {
+            d += block->millimeters;
+            block = block == last ? NULL : block->next;
+            if(block == end || block == NULL)
+                lim = end_speed;
+            else
+                lim = jerk_entry_speed(block);
+            if(lim >= 0.0f && lim < v)
+                v = min(v, jerk_reach_speed(lim, d, amax, jerk));
+        } while(block && block != end && d <= horizon);
+        end = group[g--].block;
+        end_speed = v;
     }
 
-    if(d > 0.0f) {
-        lim = (block = pl_block->next) && pl_block != plan_get_recent_block() && !sys.step_control.execute_sys_motion
-               ? sqrtf(block->condition.jerk ? block->max_entry_speed_sqr : block->entry_speed_sqr)
-               : 0.0f;
-        if(lim < prep.maximum_speed * 0.999999f) {
-            limit[n].mm = 0.0f;
-            limit[n++].speed = lim;
+    // Collect the limits for the group being executed.
+    d = 0.0f;
+    v = prep.maximum_speed * 0.999999f;
+    block = pl_block;
+    horizon = pl_block->millimeters + jerk_horizon(max(prep.maximum_speed, prep.current_speed), prep.amax, prep.jmax);
+
+    do {
+        block = block == last ? NULL : block->next;
+        bool at_end = block == end || block == NULL;
+        lim = at_end ? end_speed : jerk_entry_speed(block);
+        if(lim >= 0.0f && (lim < v || (at_end && block))) {
+            limit[n].mm = -d;
+            limit[n].speed = v = n == JERK_MAX_LIMITS - 1 ? 0.0f : lim;
+            limit[n++].settle = at_end && block != NULL;
         }
-    }
+        if(at_end || v == 0.0f || n == JERK_MAX_LIMITS)
+            break;
+        d += block->millimeters;
+    } while(d <= horizon);
 
     if(prep.hold) {
-        limit[n].mm = prep.hold_mm;
-        limit[n++].speed = 0.0f;
+        if(n && limit[n - 1].settle && prep.hold_mm < limit[n - 1].mm)
+            // Stop point is in a block with lower limits, get there first. It is recalculated when that block is loaded.
+            prep.maximum_speed = min(prep.maximum_speed, limit[n - 1].speed);
+        else {
+            limit[n].mm = prep.hold_mm;
+            limit[n].settle = false;
+            limit[n++].speed = 0.0f;
+        }
     }
+
+    return n;
+}
+
+static uint_fast8_t jerk_get_limits (jerk_limit_t *limit)
+{
+    float amax = jerk_level(pl_block, false), jerk = jerk_level(pl_block, true),
+          amax_prev = prep.amax, jerk_prev = prep.jmax;
+    uint_fast8_t n = jerk_collect_limits(limit, amax, jerk);
+
+    // Going to a higher level is optional. Stay at the previous one while braking that was planned with it and that
+    // passes through this block to a block with lower limits is in progress.
+    if((amax > amax_prev || jerk > jerk_prev) && amax_prev > 0.0f && jerk_prev > 0.0f &&
+        !jerk_check_limits(prep.current_speed, prep.accel, pl_block->millimeters + 3.0f * JERK_MM_TOLERANCE, limit, n, JerkMeet_Land))
+        n = jerk_collect_limits(limit, min(amax, amax_prev), min(jerk, jerk_prev));
 
     // Release braking if its limit is gone, e.g. new blocks were added after the last one.
     uint_fast8_t i = n;
@@ -1077,16 +1253,19 @@ static uint_fast8_t jerk_get_limits (jerk_limit_t *limit)
     return n;
 }
 
+static inline float jerk_step_distance (float v, float a, float a1, float t)
+{
+    return t * (v + t * (2.0f * a + a1) * (1.0f / 6.0f));
+}
+
 // Computes one sub-step of the jerk limited profile, updates speed, acceleration and *mm_remaining.
 // Returns the sub-step time (<= time_var).
 static float jerk_sub_step (float time_var, float *mm_remaining, jerk_limit_t *limit, uint_fast8_t n_limits)
 {
     bool reached = false, latch = false;
-    int_fast8_t idx = -1;
     float v = prep.current_speed, a = prep.accel, a1, t = time_var, d, vt = prep.maximum_speed;
-    float amax = pl_block->max_acceleration, jerk = pl_block->jerk;
 
-    if(prep.hold && *mm_remaining - prep.hold_mm < 1e-4f) { // Feed hold stop point reached.
+    if(prep.hold && *mm_remaining - prep.hold_mm < 1e-4f && v < 60.0f) { // Feed hold stop point reached.
         prep.mm_complete = *mm_remaining;
         prep.current_speed = prep.accel = 0.0f;
         return 0.0f;
@@ -1096,26 +1275,29 @@ static float jerk_sub_step (float time_var, float *mm_remaining, jerk_limit_t *l
         prep.braking = false; // Limit passed.
 
     if(!prep.braking) { // Ramp toward the nominal speed, decelerate if above it (feed override reduction).
-        a1 = v == vt && a == 0.0f ? 0.0f : jerk_ramp(v, a, vt, v < vt ? 1.0f : -1.0f, &t, &reached, amax, jerk);
-        d = t * (v + t * (2.0f * a + a1) * (1.0f / 6.0f));
-        if((idx = jerk_check_limits(reached ? vt : v + 0.5f * (a + a1) * t, reached ? 0.0f : a1, *mm_remaining - d, limit, n_limits)) >= 0) {
+        a1 = v == vt && a == 0.0f ? 0.0f : jerk_step(v, a, vt, false, &t, &reached);
+        d = jerk_step_distance(v, a, a1, t);
+        if(!jerk_check_limits(reached ? vt : v + 0.5f * (a + a1) * t, reached ? 0.0f : a1, *mm_remaining - d + JERK_MM_TOLERANCE, limit, n_limits, JerkMeet_Land)) {
             // A limit becomes unreachable: find where braking has to start (bisection on sub-step time).
             float lo = 0.0f, hi = t, mid, am;
             uint_fast8_t i = 16;
             do {
                 mid = 0.5f * (lo + hi);
                 am = a + (a1 - a) * mid / t;
-                d = mid * (v + mid * (2.0f * a + am) * (1.0f / 6.0f));
-                if(jerk_check_limits(v + 0.5f * (a + am) * mid, am, *mm_remaining - d, limit, n_limits) < 0)
+                if(jerk_check_limits(v + 0.5f * (a + am) * mid, am, *mm_remaining - jerk_step_distance(v, a, am, mid) + JERK_MM_TOLERANCE, limit, n_limits, JerkMeet_Land))
                     lo = mid;
                 else
                     hi = mid;
             } while(--i);
+            // The limit that binds at the switch point.
             am = a + (a1 - a) * hi / t;
-            d = hi * (v + hi * (2.0f * a + am) * (1.0f / 6.0f));
-            int_fast8_t idx_hi = jerk_check_limits(v + 0.5f * (a + am) * hi, am, *mm_remaining - d, limit, n_limits);
-            prep.brake_limit = limit[idx_hi >= 0 ? idx_hi : idx]; // The limit that binds at the switch point.
-            if(lo > 0.0f) { // Continue up to the switch point, brake from there.
+            d = *mm_remaining - jerk_step_distance(v, a, am, hi) + JERK_MM_TOLERANCE;
+            for(i = 0; i < n_limits - 1; i++) {
+                if(!jerk_can_meet(v + 0.5f * (a + am) * hi, am, d - limit[i].mm, &limit[i], JerkMeet_Land))
+                    break;
+            }
+            prep.brake_limit = limit[i];
+            if(lo > JERK_MIN_STEP) { // Continue up to the switch point, brake from there.
                 a1 = a + (a1 - a) * lo / t;
                 t = lo;
                 reached = false;
@@ -1126,22 +1308,76 @@ static float jerk_sub_step (float time_var, float *mm_remaining, jerk_limit_t *l
     }
 
     if(prep.braking) {
-        t = time_var;
-        if((a1 = jerk_ramp(v, a, vt = prep.brake_limit.speed, -1.0f, &t, &reached, amax, jerk)) == 0.0f && t == 0.0f) {
-            if(vt > 1e-3f) // At the limit speed, cruise to the limit position.
-                t = min(time_var, (*mm_remaining - prep.brake_limit.mm) / vt);
-            else { // Stopped at a zero speed limit (end of buffer or feed hold): snap to it.
-                *mm_remaining = max(prep.brake_limit.mm, prep.mm_complete);
+
+        jerk_meet_t how = JerkMeet_Settle;
+        float left = *mm_remaining - prep.brake_limit.mm, creep = min(0.5f * prep.jmax * DT_SEGMENT * DT_SEGMENT, 60.0f);
+
+        if(a == 0.0f && v <= 0.1f * creep) { // Practically stopped.
+            if(prep.hold && prep.brake_limit.mm == prep.hold_mm) { // Feed hold, no need to go any further.
+                prep.hold_mm = prep.mm_complete = *mm_remaining;
                 prep.braking = false;
-                prep.current_speed = prep.accel = 0.0f;
+                prep.current_speed = 0.0f;
                 return 0.0f;
             }
+            if(prep.brake_limit.speed <= creep && left <= creep * DT_SEGMENT) { // Limit is a stop, cover what remains.
+                t = min(time_var, left / creep);
+                d = min(t * creep, *mm_remaining - prep.mm_complete);
+                if((*mm_remaining -= d) - prep.brake_limit.mm < JERK_MM_TOLERANCE) {
+                    *mm_remaining = max(prep.brake_limit.mm, prep.mm_complete);
+                    prep.braking = false;
+                    prep.current_speed = min(v, prep.brake_limit.speed);
+                }
+                prep.ramp_type = Ramp_Decel;
+                return t;
+            }
+            latch = true; // Stopped early, release braking for the next sub-step.
+        } else if(a == 0.0f && v < 0.9f * prep.brake_limit.speed)
+            latch = true; // Slowed down more than needed, as above.
+
+        // Brake no harder than needed: aim for the limit that binds, then for successively lower ones and finally for a
+        // stop until all limits can still be met after the sub-step.
+        vt = prep.brake_limit.speed;
+        while(true) {
+            t = time_var;
+            a1 = jerk_step(v, a, vt, true, &t, &reached);
+            if(t == 0.0f) { // Hold speed up to the limit.
+                vt = min(v, vt);
+                t = vt > 0.0f ? min(time_var, left / vt) : time_var;
+            }
+            d = jerk_step_distance(v, a, a1, t);
+            if(jerk_check_limits(reached ? vt : v + 0.5f * (a + a1) * t, reached ? 0.0f : a1,
+                                  *mm_remaining - d + 3.0f * JERK_MM_TOLERANCE, limit, n_limits, how))
+                break;
+            if(vt == 0.0f) {
+                if(how == JerkMeet_Speed)
+                    break;
+                how = JerkMeet_Speed; // Speed limits come first, retry without requiring zero acceleration.
+                vt = prep.brake_limit.speed;
+                continue;
+            }
+            float lower = 0.0f;
+            uint_fast8_t i = n_limits;
+            while(i--) {
+                if(limit[i].speed < vt && limit[i].speed > lower)
+                    lower = limit[i].speed;
+            }
+            vt = lower;
         }
+
+        if(latch)
+            prep.braking = latch = false;
+    }
+
+    if((d = v + 0.5f * (a + a1) * t) < 0.0f && !reached) { // Do not reverse if stopping can not be avoided.
+        t = max(t * v / (v - d), JERK_MIN_STEP);
+        a1 = vt = 0.0f;
+        reached = true;
+        latch = false;
     }
 
     // Clip at the end of the block: solve v * t + a * t^2 / 2 + jr * t^3 / 6 = dm for t. Distance increases
     // with t, Newton steps are kept inside the bracket [lo, hi] and replaced by bisection if they leave it.
-    if((d = t * (v + t * (2.0f * a + a1) * (1.0f / 6.0f))) > *mm_remaining - prep.mm_complete) {
+    if((d = jerk_step_distance(v, a, a1, t)) > *mm_remaining - prep.mm_complete) {
         float jr = (a1 - a) / t, dm = *mm_remaining - prep.mm_complete, lo = 0.0f, hi = t, f, df;
         uint_fast8_t i = 10;
         t *= 0.5f;
@@ -1163,7 +1399,8 @@ static float jerk_sub_step (float time_var, float *mm_remaining, jerk_limit_t *l
     prep.current_speed = reached ? vt : max(v + 0.5f * (a + a1) * t, 0.0f);
     prep.accel = reached ? 0.0f : a1;
     prep.ramp_type = prep.accel > 0.0f ? Ramp_Accel : (prep.accel < 0.0f ? Ramp_Decel : Ramp_Cruise);
-    *mm_remaining -= d;
+    if((*mm_remaining -= d) - prep.mm_complete < JERK_MM_TOLERANCE * 0.01f) // Avoid being left with a round-off residue.
+        *mm_remaining = prep.mm_complete;
 
     return t;
 }
@@ -1253,12 +1490,17 @@ void st_prep_buffer (void)
 #endif
 
 #if ENABLE_JERK_ACCELERATION
+                bool was_jerk = prep.jerk;
                 if((prep.jerk = pl_block->condition.jerk)) {
                     // Speed and acceleration carry over, stop points are measured from the end of the new block.
                     prep.hold_mm += pl_block->millimeters;
                     prep.brake_limit.mm += pl_block->millimeters;
+                    if(prep.hold && (jerk_level(pl_block, false) < prep.amax || jerk_level(pl_block, true) < prep.jmax))
+                        prep.hold = false; // Lower axis limits, recalculate the stop point.
                 } else {
                     prep.accel = 0.0f;
+                    if(was_jerk)
+                        prep.exit_speed = prep.current_speed; // Used as entry speed when in feed hold.
                     if(pl_block->entry_speed_sqr > prep.current_speed * prep.current_speed) // Entered from a jerk limited block slower than planned.
                         pl_block->entry_speed_sqr = prep.current_speed * prep.current_speed;
                 }
@@ -1299,7 +1541,9 @@ void st_prep_buffer (void)
                     prep.hold = false;
                 else if(!prep.hold) {
                     prep.hold = true;
-                    prep.hold_mm = pl_block->millimeters - max(jerk_brake_distance(prep.current_speed, prep.accel, 0.0f, pl_block->max_acceleration, pl_block->jerk), 0.0f);
+                    prep.hold_mm = pl_block->millimeters - max(jerk_brake_distance(prep.current_speed, prep.accel, 0.0f,
+                                                                                 jerk_level(pl_block, false),
+                                                                                 jerk_level(pl_block, true)), 0.0f);
                 }
             } else
 #endif
@@ -1431,7 +1675,7 @@ void st_prep_buffer (void)
             minimum_mm = 0.0f;
 
 #if ENABLE_JERK_ACCELERATION
-        jerk_limit_t limit[3];
+        jerk_limit_t limit[JERK_MAX_LIMITS + 1]; // + feed hold stop point
         uint_fast8_t n_limits = prep.jerk ? jerk_get_limits(limit) : 0;
 #endif
 
@@ -1593,6 +1837,12 @@ void st_prep_buffer (void)
         */
         float step_dist_remaining = prep.steps_per_mm * mm_remaining; // Convert mm_remaining to steps
         uint32_t n_steps_remaining = (uint32_t)ceilf(step_dist_remaining); // Round-up current steps remaining
+
+#if ENABLE_JERK_ACCELERATION
+        // A feed hold may end right at the start of a block, do not let round-off add a step to it.
+        if(n_steps_remaining > prep.steps_remaining)
+            n_steps_remaining = prep.steps_remaining;
+#endif
 
         prep_segment->n_step = (uint_fast16_t)(prep.steps_remaining - n_steps_remaining); // Compute number of steps to execute.
 
