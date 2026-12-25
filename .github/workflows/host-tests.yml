@@ -1,6 +1,6 @@
-# Add as .github/workflows/host-tests.yml in the core repository.
-# Publish ci-source-selection first; switch BOTH harness refs to a release tag
-# or the same reviewed commit SHA before making this a required check.
+# Runs the host tests from Expatria-Technologies/Grblhal_Unit_tests on each push and pull request.
+# Both harness refs must name the same commit. Use a full commit SHA so that a removed or
+# changed branch in the test repository cannot break this check.
 name: Core host tests
 on:
   push:
@@ -10,10 +10,12 @@ permissions:
   contents: read
 jobs:
   core:
-    uses: petervanderwalt/Unit_tests/.github/workflows/reusable-tests.yml@ci-source-selection
+    uses: Expatria-Technologies/Grblhal_Unit_tests/.github/workflows/reusable-tests.yml@256159b1f0af890026bfab9a993067bdbe882a23
     with:
-      harness_repository: petervanderwalt/Unit_tests
-      harness_ref: ci-source-selection
+      harness_repository: Expatria-Technologies/Grblhal_Unit_tests
+      harness_ref: 256159b1f0af890026bfab9a993067bdbe882a23
       suite: core
       source_repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       source_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      source_base_ref: ${{ github.event.pull_request.base.sha || '' }}
+      source_base_repository: ${{ github.event.pull_request.base.sha && github.repository || '' }}
