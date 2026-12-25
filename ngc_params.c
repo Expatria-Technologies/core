@@ -195,9 +195,25 @@ FLASHMEM static float _absolute_pos (uint_fast8_t axis)
 
 FLASHMEM static float _relative_pos (uint_fast8_t axis)
 {
-    axis = axis_map[axis];
+    float value = 0.0f;
 
-    return _convert_pos(axis <= 9 ? sys.position[axis] / settings.axis[axis].steps_per_mm - gc_get_offset(axis, false) : 0.0f, axis);
+    if((axis = axis_map[axis]) <= 9) {
+#ifdef ROTATION_ENABLE
+        if(axis <= Y_AXIS) {
+
+            coord_data_t pos = {
+                .x = sys.position[X_AXIS] / settings.axis[X_AXIS].steps_per_mm - gc_get_offset(X_AXIS, false),
+                .y = sys.position[Y_AXIS] / settings.axis[Y_AXIS].steps_per_mm - gc_get_offset(Y_AXIS, false)
+            };
+
+            gc_remove_rotation(pos.values);
+            value = pos.values[axis];
+        } else
+#endif
+        value = sys.position[axis] / settings.axis[axis].steps_per_mm - gc_get_offset(axis, false);
+    }
+
+    return _convert_pos(value, axis);
 }
 
 // numbered parameters
@@ -208,9 +224,29 @@ FLASHMEM static float probe_coord (ngc_param_id_t id)
     uint_fast8_t axis = axis_map[(id % 10)];
     coord_system_data_t offset;
 
-    if(axis <= 9 && (sys.probe_coordsys_id == gc_state.modal.g5x_offset.id || settings_read_coord_data(sys.probe_coordsys_id, &offset)))
-        value = sys.probe_position[axis] / settings.axis[axis].steps_per_mm -
-                 (sys.probe_coordsys_id == gc_state.modal.g5x_offset.id ? gc_state.modal.g5x_offset.data.coord.values[axis] : offset.coord.values[axis]);
+    if(axis <= 9) {
+
+        if(sys.probe_coordsys_id == gc_state.modal.g5x_offset.id)
+            memcpy(&offset, &gc_state.modal.g5x_offset.data, sizeof(coord_system_data_t));
+        else if(!settings_read_coord_data(sys.probe_coordsys_id, &offset))
+            return _convert_pos(value, axis);
+
+        value = sys.probe_position[axis] / settings.axis[axis].steps_per_mm - offset.coord.values[axis];
+
+#ifdef ROTATION_ENABLE
+        if(axis <= Y_AXIS && offset.rotation != 0.0f) {
+
+            plane_t plane = { .axis_0 = X_AXIS, .axis_1 = Y_AXIS, .axis_linear = Z_AXIS };
+            coord_data_t pos = {
+                .x = sys.probe_position[X_AXIS] / settings.axis[X_AXIS].steps_per_mm - offset.coord.x,
+                .y = sys.probe_position[Y_AXIS] / settings.axis[Y_AXIS].steps_per_mm - offset.coord.y
+            };
+
+            rotate(&pos, plane, -offset.rotation);
+            value = pos.values[axis];
+        }
+#endif
+    }
 
     return _convert_pos(value, axis);
 }
@@ -320,7 +356,7 @@ FLASHMEM static float coord_system_offset (ngc_param_id_t id)
 #endif
 #ifdef ROTATION_ENABLE
     if(axis <= 10 && settings_read_coord_data((coord_system_id_t)id, &offset))
-        value = axis == 10 ? offset.rotation : offset.coord.values[axis];
+        value = axis == 10 ? offset.rotation * DEGRAD : offset.coord.values[axis];
 #else
     if(axis <= 9 && settings_read_coord_data((coord_system_id_t)id, &offset))
         value = offset.coord.values[axis];

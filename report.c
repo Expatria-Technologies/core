@@ -1332,6 +1332,9 @@ void report_realtime_status (stream_write_ptr stream_write, status_report_tracki
             wco[idx] = gc_get_offset(idx, true);
             print_position[idx] -= wco[idx];
         }
+#ifdef ROTATION_ENABLE
+        gc_remove_rotation(print_position);
+#endif
     }
 
     // Report position
@@ -1538,8 +1541,11 @@ void report_realtime_status (stream_write_ptr stream_write, status_report_tracki
             stream_write("|WCO:");
             stream_write(get_axis_values(wco, true));
 #ifdef ROTATION_ENABLE
-//            stream_write(":");
-//            stream_write(ftoa(gc_state.modal.g5x_offset.data.rotation, 2));
+            // Rotation in degrees, only added when the coordinate system is rotated: WPos = rotate(MPos - WCO, -WCR)
+            if(gc_state.modal.g5x_offset.data.rotation != 0.0f) {
+                stream_write("|WCR:");
+                stream_write(ftoa(gc_state.modal.g5x_offset.data.rotation * DEGRAD, 3));
+            }
 #endif
         }
 
