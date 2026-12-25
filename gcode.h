@@ -567,7 +567,9 @@ typedef struct {
     tool_offset_mode_t tool_offset_mode; //!< {G43,G43.1,G49}
     coord_system_t g5x_offset;           //!< {G54,G55,G56,G57,G58,G59,G59.1,G59.2,G59.3}
 #if ENABLE_PATH_BLENDING
-    control_mode_t control;              //!< {G61} NOTE: Don't track. Only default supported.
+    control_mode_t control;              //!< {G61,G61.1,G64}
+    float path_tolerance;                //!< {G64} Path blending tolerance in mm, 0 if not specified.
+    float cam_tolerance;                 //!< {G64} Naive CAM tolerance in mm, same as path_tolerance if not specified.
 #endif
     program_flow_t program_flow;         //!< {M0,M1,M2,M30,M60}
     coolant_state_t coolant;             //!< {M7,M8,M9}
@@ -717,10 +719,6 @@ typedef struct {
     float feed_rate;                //!< Millimeters/min
     float distance_per_rev;         //!< Millimeters/rev
     float position[N_AXIS];         //!< Where the interpreter considers the tool to be at this point in the code
-#if ENABLE_PATH_BLENDING
-    float path_tolerance;           //!< Path blending tolerance
-    float cam_tolerance;            //!< Naive CAM tolerance
-#endif
     line_number_t line_number;      //!< Last line number sent
     tool_id_t tool_pending;         //!< Tool to be selected on next M6
     tool_id_t g43_pending;          //!< Tool offset from tool in tool table to be applied on M6 completed, set when G43 is in block with M6

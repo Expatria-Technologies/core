@@ -39,11 +39,12 @@ typedef union {
                  target_valid         :1,
                  target_validated     :1,
                  probing_toolsetter   :1,
+                 exact_stop           :1, //!< Come to a stop at the end of the motion (G61.1), handled by mc_line() and mc_arc().
 #if ENABLE_JERK_ACCELERATION
                  jerk                 :1,
-                 unassigned           :3;
+                 unassigned           :2;
 #else
-                 unassigned           :4;
+                 unassigned           :3;
 #endif
         coolant_state_t coolant;
     };
@@ -109,6 +110,9 @@ typedef struct plan_block {
     float max_junction_speed_sqr;   // Junction entry speed limit based on direction vectors in (mm/min)^2
     float rapid_rate;               // Axis-limit adjusted maximum rate for this block direction in (mm/min)
     float programmed_rate;          // Programmed rate of this block (mm/min).
+#if ENABLE_PATH_BLENDING
+    float max_rate;                 // Speed limit in (mm/min), applied after overrides. 0 if no limit.
+#endif
 #ifdef KINEMATICS_API
     float rate_multiplier;          // Rate multiplier of this block.
 #endif
@@ -139,6 +143,8 @@ typedef struct {
 #if ENABLE_PATH_BLENDING
     float path_tolerance;           //!< Path blending tolerance.
     float cam_tolerance;            //!< Naive CAM tolerance.
+    float max_rate;                 //!< Speed limit in mm/min, applied after overrides. 0 if no limit.
+    float acceleration_scale;       //!< Acceleration and jerk scaling, applied on top of any acceleration profile. 0 if no scaling.
 #endif
 #if PLANNER_ADD_MOTION_MODE
     motion_mode_t motion_mode;
@@ -162,6 +168,9 @@ typedef struct {
   float previous_unit_vec[N_AXIS];  // Unit vector of previous path line segment
   float previous_nominal_speed;     // Nominal speed of previous path line segment
   float actual_rpm;                 // Updated when in units per revolution blocks (G95) mode.
+#if ENABLE_PATH_BLENDING
+  bool exact_stop;                  // Set when the next block has to start from standstill.
+#endif
   struct {
       override_t feed_rate;         //!< Feed rate override value in percent
       override_t rapid_rate;        //!< Rapids override value in percent
@@ -215,6 +224,11 @@ bool plan_check_full_buffer (void);
 void plan_feed_override (override_t feed_override, override_t rapid_override);
 
 void plan_data_init (plan_line_data_t *plan_data);
+
+#if ENABLE_PATH_BLENDING
+// Force the next block added to the planner buffer to start from standstill.
+void plan_exact_stop (void);
+#endif
 
 void plan_sync_velocity (void *block);
 

@@ -323,6 +323,11 @@ float plan_compute_profile_nominal_speed (plan_block_t *block)
             nominal_speed = block->rapid_rate;
     }
 
+#if ENABLE_PATH_BLENDING
+    if(block->max_rate > 0.0f && nominal_speed > block->max_rate)
+        nominal_speed = block->max_rate;
+#endif
+
 // TODO: if nominal speed is outside bounds when synchronized motion is on then (?? retract and) abort, ignore overrides?
     return nominal_speed > MINIMUM_FEED_RATE ? nominal_speed : MINIMUM_FEED_RATE;
 }
@@ -542,6 +547,12 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
         block->max_acceleration *= pl_data->acceleration_factor;
         block->jerk *= pl_data->acceleration_factor;
   #endif
+  #if ENABLE_PATH_BLENDING
+        if(pl_data->acceleration_scale > 0.0f) {
+            block->max_acceleration *= pl_data->acceleration_scale;
+            block->jerk *= pl_data->acceleration_scale;
+        }
+  #endif
     } else
 #endif // ENABLE_JERK_ACCELERATION
     {
@@ -549,8 +560,15 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
 #if ENABLE_ACCELERATION_PROFILES
         block->acceleration *= pl_data->acceleration_factor;
 #endif
+#if ENABLE_PATH_BLENDING
+        if(pl_data->acceleration_scale > 0.0f)
+            block->acceleration *= pl_data->acceleration_scale;
+#endif
     }
     block->rapid_rate = limit_max_rate_by_axis_maximum(unit_vec);
+#if ENABLE_PATH_BLENDING
+    block->max_rate = pl_data->max_rate;
+#endif
 #ifdef KINEMATICS_API
     block->rate_multiplier = pl_data->rate_multiplier;
 #endif
@@ -646,6 +664,13 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
 
     // Block system motion from updating this data to ensure next g-code motion is computed correctly.
     if (!block->condition.system_motion) {
+
+#if ENABLE_PATH_BLENDING
+        if(pl.exact_stop) { // Previous motion was in exact stop mode (G61.1).
+            pl.exact_stop = false;
+            block->max_junction_speed_sqr = 0.0f;
+        }
+#endif
 
         pl.previous_nominal_speed = plan_compute_profile_parameters(block, plan_compute_profile_nominal_speed(block), pl.previous_nominal_speed);
 
@@ -791,6 +816,16 @@ FLASHMEM void plan_feed_override (override_t feed_override, override_t rapid_ove
     else
         _plan_feed_override(sys.override.feed_rate, sys.override.rapid_rate);
 }
+
+#if ENABLE_PATH_BLENDING
+
+// Force the next block added to the planner buffer to start from standstill.
+void plan_exact_stop (void)
+{
+    pl.exact_stop = true;
+}
+
+#endif
 
 FLASHMEM void plan_data_init (plan_line_data_t *plan_data)
 {
