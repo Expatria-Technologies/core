@@ -10,10 +10,10 @@ permissions:
   contents: read
 jobs:
   core:
-    uses: Expatria-Technologies/Grblhal_Unit_tests/.github/workflows/reusable-tests.yml@256159b1f0af890026bfab9a993067bdbe882a23
+    uses: Expatria-Technologies/Grblhal_Unit_tests/.github/workflows/reusable-tests.yml@868678a42fe60e89e6358c641ef9a43b438ff14d
     with:
       harness_repository: Expatria-Technologies/Grblhal_Unit_tests
-      harness_ref: 256159b1f0af890026bfab9a993067bdbe882a23
+      harness_ref: 868678a42fe60e89e6358c641ef9a43b438ff14d
       suite: core
       source_repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       source_ref: ${{ github.event.pull_request.head.sha || github.sha }}
