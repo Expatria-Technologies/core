@@ -4627,30 +4627,8 @@ status_code_t gc_execute_block (char *block)
                 // Update system coordinate system if currently active.
                 if(gc_state.modal.g5x_offset.id == coord_system.id) {
 
-#ifdef ROTATION_ENABLE
-
-                    if(gc_state.modal.g5x_offset.data.rotation != 0.0f &&
-                        gc_state.modal.g5x_offset.data.rotation != coord_system.data.rotation) {
-
-                        gc_state.position[plane.axis_0] -= (gc_state.g92_offset.coord.values[plane.axis_0] + gc_state.modal.tool_length_offset[plane.axis_0]);
-                        gc_state.position[plane.axis_1] -= (gc_state.g92_offset.coord.values[plane.axis_1] + gc_state.modal.tool_length_offset[plane.axis_1]);
-                        rotate((coord_data_t *)&gc_state.position, plane, -gc_block.modal.g5x_offset.data.rotation);
-                        gc_state.position[plane.axis_0] -= gc_block.modal.g5x_offset.data.coord.values[plane.axis_0];
-                        gc_state.position[plane.axis_1] -= gc_block.modal.g5x_offset.data.coord.values[plane.axis_1];
-                    }
-
+                    // NOTE: gc_state.position is the machine position, it is not changed by updating the offset or rotation.
                     memcpy(&gc_state.modal.g5x_offset.data, &coord_system.data, sizeof(coord_system_data_t));
-
-                    if(gc_state.modal.g5x_offset.data.rotation != 0.0f) {
-                        gc_state.position[plane.axis_0] += gc_block.modal.g5x_offset.data.coord.values[plane.axis_0];
-                        gc_state.position[plane.axis_1] += gc_block.modal.g5x_offset.data.coord.values[plane.axis_1];
-                        rotate((coord_data_t *)gc_state.position, plane, gc_state.modal.g5x_offset.data.rotation);
-                        gc_state.position[plane.axis_0] += (gc_state.g92_offset.coord.values[plane.axis_0] + gc_state.modal.tool_length_offset[plane.axis_0]);
-                        gc_state.position[plane.axis_1] += (gc_state.g92_offset.coord.values[plane.axis_1] + gc_state.modal.tool_length_offset[plane.axis_1]);
-                    }
-#else
-                    memcpy(&gc_state.modal.g5x_offset.data, &coord_system.data, sizeof(coord_system_data_t));
-#endif
                     system_flag_wco_change();
                 }
             }
