@@ -89,6 +89,13 @@ DCRAM static struct {
 kinematics_t kinematics;
 #endif
 
+#if ENABLE_PATH_BLENDING && !(defined(PLATFORMIO) && defined(ARDUINO))
+__attribute__((weak)) void path_blending_init (void)
+{
+    // NOOP
+}
+#endif
+
 __attribute__((weak)) void board_ports_init (void)
 {
     // NOOP
