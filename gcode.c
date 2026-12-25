@@ -278,16 +278,60 @@ void gc_clear_offset (coord_system_id_t id)
         settings_write_coord_data(id, &coord_data);
 }
 
+#ifdef ROTATION_ENABLE
+
+// Coordinate system rotation, same transform as LinuxCNC:
+//   machine = tool offset + G5x offset + rotate(program + G92 offset)
+// Rotation is always in the XY plane, around the origin of the coordinate system.
+
+PROGMEM static const plane_t rotation_plane = {
+    .axis_0 = X_AXIS,
+    .axis_1 = Y_AXIS,
+    .axis_linear = Z_AXIS
+};
+
+// Get the program XY position, without the G92 offset subtracted, for a machine position.
+static void rotation_get_program_xy (coord_data_t *pos, const float *mpos, const coord_system_data_t *system, const float *tool_offset)
+{
+    pos->x = mpos[X_AXIS] - system->coord.x - tool_offset[X_AXIS];
+    pos->y = mpos[Y_AXIS] - system->coord.y - tool_offset[Y_AXIS];
+
+    rotate(pos, rotation_plane, -system->rotation);
+}
+
+// Rotates a position with the offsets from gc_get_offset() subtracted to the axes of the active coordinate system.
+void gc_remove_rotation (float *position)
+{
+    if(gc_state.modal.g5x_offset.data.rotation != 0.0f)
+        rotate((coord_data_t *)position, rotation_plane, -gc_state.modal.g5x_offset.data.rotation);
+}
+
+#endif // ROTATION_ENABLE
+
+// NOTE: when the active coordinate system is rotated the X and Y offsets have the G92 offset rotated to machine axes.
+//       Use gc_remove_rotation() on the position after subtracting the offsets to get the work position.
 float gc_get_offset (uint_fast8_t idx, bool real_time)
 {
     offset_id_t offset_id;
 
-    if(real_time &&
-        !(settings.status_report.machine_position && settings.status_report.sync_on_wco_change) &&
-          (offset_id = st_get_offset_id()) >= 0)
-        return gc_state.modal.g5x_offset.data.coord.values[idx] + gc_state.offset_queue[offset_id].values[idx] + gc_state.modal.tool_length_offset[idx];
-    else
-        return gc_state.modal.g5x_offset.data.coord.values[idx] + gc_state.g92_offset.coord.values[idx] + gc_state.modal.tool_length_offset[idx];
+    float *g92_offset = real_time &&
+                         !(settings.status_report.machine_position && settings.status_report.sync_on_wco_change) &&
+                           (offset_id = st_get_offset_id()) >= 0
+                         ? gc_state.offset_queue[offset_id].values
+                         : gc_state.g92_offset.coord.values;
+
+#ifdef ROTATION_ENABLE
+    if(idx <= Y_AXIS && gc_state.modal.g5x_offset.data.rotation != 0.0f) {
+
+        coord_data_t offset = { .x = g92_offset[X_AXIS], .y = g92_offset[Y_AXIS] };
+
+        rotate(&offset, rotation_plane, gc_state.modal.g5x_offset.data.rotation);
+
+        return gc_state.modal.g5x_offset.data.coord.values[idx] + offset.values[idx] + gc_state.modal.tool_length_offset[idx];
+    }
+#endif
+
+    return gc_state.modal.g5x_offset.data.coord.values[idx] + g92_offset[idx] + gc_state.modal.tool_length_offset[idx];
 }
 
 inline static float gc_get_block_offset (parser_block_t *gc_block, uint_fast8_t idx)
@@ -1315,15 +1359,6 @@ status_code_t gc_execute_block (char *block)
 
 #endif // NGC_EXPRESSIONS_ENABLE
 
-#ifdef ROTATION_ENABLE
-
-    PROGMEM static const axes_signals_t rotate_axes[] = {
-        { .x = On, .y = On },
-        { .x = On, .z = On },
-        { .y = On, .z = On }
-    };
-
-#endif
     status_code_t status = Status_OK;
     struct {
         float f;
@@ -3084,6 +3119,9 @@ status_code_t gc_execute_block (char *block)
     // [18. Set retract mode ]: N/A.
 
     tool_data_t tool;
+#ifdef ROTATION_ENABLE
+    axes_signals_t programmed_axes = {0}; // Axes programmed for a move, axis_words has both X and Y set when the move is rotated.
+#endif
 
     // [19. Remaining non-modal actions ]: Check go to predefined position, set G10, or set axis offsets.
     // NOTE: We need to separate the non-modal commands that are axis word-using (G10/G28/G30/G92), as these
@@ -3095,7 +3133,7 @@ status_code_t gc_execute_block (char *block)
         case NonModal_Settings:;
 
             // [G10 Errors]: L missing and is not 2 or 20. P word missing. (Negative P value done.)
-            // [G10 L2 Errors]: R word NOT SUPPORTED. P value not 0 to N_WorkCoordinateSystems (max 9). Axis words missing.
+            // [G10 L2 Errors]: R word not supported (when rotation is not enabled). P value not 0 to N_WorkCoordinateSystems (max 9). Axis words missing.
             // [G10 L20 Errors]: P must be 0 to N_WorkCoordinateSystems (max 9). Axis words missing.
             // [G10 L0 Errors]:  No tool table or tool in spindle.
             // [G10 L1, L10, L11 Errors]: P must be 0 to grbl.tool_table.n_tools. Axis words or R word missing.
@@ -3164,6 +3202,22 @@ status_code_t gc_execute_block (char *block)
                         gc_block.words.r = Off;
                     }
   #endif
+#endif
+#ifdef ROTATION_ENABLE
+                    if(gc_block.values.l == 20 && coord_system.data.rotation != 0.0f && (axis_words.x || axis_words.y)) {
+                        // Move the origin so that the current program position becomes the programmed values,
+                        // an axis not programmed keeps its current program position.
+                        coord_data_t pos;
+                        rotation_get_program_xy(&pos, gc_state.position, &coord_system.data, gc_state.modal.tool_length_offset);
+                        if(axis_words.x)
+                            pos.x = gc_block.values.xyz[X_AXIS] + gc_state.g92_offset.coord.x;
+                        if(axis_words.y)
+                            pos.y = gc_block.values.xyz[Y_AXIS] + gc_state.g92_offset.coord.y;
+                        rotate(&pos, rotation_plane, coord_system.data.rotation);
+                        coord_system.data.coord.x = gc_state.position[X_AXIS] - gc_state.modal.tool_length_offset[X_AXIS] - pos.x;
+                        coord_system.data.coord.y = gc_state.position[Y_AXIS] - gc_state.modal.tool_length_offset[Y_AXIS] - pos.y;
+                        axis_words.x = axis_words.y = Off;
+                    }
 #endif
                     // Pre-calculate the coordinate data changes.
                     idx = N_AXIS;
@@ -3239,6 +3293,21 @@ status_code_t gc_execute_block (char *block)
                             // else, keep current stored value.
                         } while(idx);
 
+#ifdef ROTATION_ENABLE
+                        if(gc_block.values.l == 10 && gc_state.modal.g5x_offset.data.rotation != 0.0f && (axis_words.x || axis_words.y)) {
+                            // An axis not programmed keeps the current tool offset along that, rotated, axis.
+                            coord_data_t pos, offset = { .x = gc_state.modal.tool_length_offset[X_AXIS], .y = gc_state.modal.tool_length_offset[Y_AXIS] };
+                            rotation_get_program_xy(&pos, gc_state.position, &gc_state.modal.g5x_offset.data, null_vector.values);
+                            rotate(&offset, rotation_plane, -gc_state.modal.g5x_offset.data.rotation);
+                            if(axis_words.x)
+                                offset.x = pos.x - gc_state.g92_offset.coord.x - gc_block.values.xyz[X_AXIS];
+                            if(axis_words.y)
+                                offset.y = pos.y - gc_state.g92_offset.coord.y - gc_block.values.xyz[Y_AXIS];
+                            rotate(&offset, rotation_plane, gc_state.modal.g5x_offset.data.rotation);
+                            tool.offset.values[X_AXIS] = offset.x;
+                            tool.offset.values[Y_AXIS] = offset.y;
+                        }
+#endif
                     } else
                         RETURN(Status_GcodeUnsupportedCommand);
                     break;
@@ -3257,6 +3326,10 @@ status_code_t gc_execute_block (char *block)
 
             // Update axes defined only in block. Offsets current system to defined value. Does not update when
             // active coordinate system is selected, but is still active unless G92.1 disables it.
+#ifdef ROTATION_ENABLE
+            coord_data_t program_pos, g92_value = { .x = gc_block.values.xyz[X_AXIS], .y = gc_block.values.xyz[Y_AXIS] };
+            rotation_get_program_xy(&program_pos, gc_state.position, &gc_block.modal.g5x_offset.data, gc_state.modal.tool_length_offset);
+#endif
             idx = N_AXIS;
             do { // Axes indices are consistent, so loop may be used.
                 if(bit_istrue(axis_words.mask, bit(--idx))) {
@@ -3265,6 +3338,15 @@ status_code_t gc_execute_block (char *block)
                 } else
                     gc_block.values.xyz[idx] = gc_state.g92_offset.coord.values[idx];
             } while(idx);
+
+#ifdef ROTATION_ENABLE
+            if(gc_block.modal.g5x_offset.data.rotation != 0.0f) {
+                if(axis_words.x)
+                    gc_block.values.xyz[X_AXIS] = program_pos.x - g92_value.x;
+                if(axis_words.y)
+                    gc_block.values.xyz[Y_AXIS] = program_pos.y - g92_value.y;
+            }
+#endif
             break;
             
 #if ENABLE_ACCELERATION_PROFILES
@@ -3288,39 +3370,32 @@ status_code_t gc_execute_block (char *block)
             if((axis_words.mask || gc_block.modal.motion == MotionMode_CwArc || gc_block.modal.motion == MotionMode_CcwArc) && axis_command != AxisCommand_ToolLengthOffset) { // TLO block any axis command.
 
 #ifdef ROTATION_ENABLE
-                axes_signals_t r_axes = {0}, r_around;
-                uint_fast8_t idx_0 = 0, idx_1 = 0;
+                // NOTE: incremental jogs are along the machine axes. G53 moves are not rotated.
+                bool is_rotated = gc_block.modal.g5x_offset.data.rotation != 0.0f &&
+                                   (axis_words.x || axis_words.y) &&
+                                    gc_block.non_modal_command != NonModal_AbsoluteOverride &&
+                                     !(gc_parser_flags.jog_motion && gc_block.modal.distance_incremental);
 
-                if(!(gc_parser_flags.jog_motion || gc_block.non_modal_command == NonModal_AbsoluteOverride) &&
-                      (r_axes.mask = (gc_block.modal.g5x_offset.data.rotation == 0.0f
-                        ? 0
-                        : (axis_words.mask & (r_around.mask = rotate_axes[gc_block.modal.plane_select].mask))))) {
+                programmed_axes.mask = axis_words.mask;
 
-                    if(gc_block.modal.distance_incremental)
-                        axis_words.mask |= (r_axes.mask = r_around.mask);
+                if(is_rotated) {
 
-                    if(r_axes.mask != r_around.mask) {
-                        point_3d_t pos;
-                        memcpy(&pos, gc_state.position, sizeof(point_3d_t));
-                        idx_0 = ffs(r_axes.mask) - 1;
-                        idx_1 = ffs((r_axes.mask ^ r_around.mask) & r_around.mask) - 1;
-                        pos.values[idx_0] -= (gc_state.g92_offset.coord.values[idx_0] + gc_state.modal.tool_length_offset[idx_0]);
-                        pos.values[idx_1] -= (gc_state.g92_offset.coord.values[idx_1] + gc_state.modal.tool_length_offset[idx_1]);
-                        rotate((coord_data_t *)&pos, plane, -gc_block.modal.g5x_offset.data.rotation);
-                        gc_block.values.xyz[idx_1] = pos.values[idx_1] - gc_block.modal.g5x_offset.data.coord.values[idx_1];
-                        axis_words.mask |= r_around.mask;
-                    } else {
-                        idx_0 = ffs(r_around.mask) - 1;
-                        bit_false(r_around.mask, bit(idx_0));
-                        idx_1 = ffs(r_around.mask) - 1;
-                    }
+                    coord_data_t target = {0};
 
-                    if(!gc_block.modal.distance_incremental) {
-                        gc_block.values.xyz[plane.axis_0] += gc_block.modal.g5x_offset.data.coord.values[plane.axis_0];
-                        gc_block.values.xyz[plane.axis_1] += gc_block.modal.g5x_offset.data.coord.values[plane.axis_1];
-                    }
+                    // An axis not programmed keeps its current program position.
+                    if(!gc_block.modal.distance_incremental)
+                        rotation_get_program_xy(&target, gc_state.position, &gc_block.modal.g5x_offset.data, gc_state.modal.tool_length_offset);
 
-                    rotate((coord_data_t *)gc_block.values.xyz, plane, gc_block.modal.g5x_offset.data.rotation);
+                    if(axis_words.x)
+                        target.x = gc_block.values.xyz[X_AXIS] + (gc_block.modal.distance_incremental ? 0.0f : gc_state.g92_offset.coord.x);
+                    if(axis_words.y)
+                        target.y = gc_block.values.xyz[Y_AXIS] + (gc_block.modal.distance_incremental ? 0.0f : gc_state.g92_offset.coord.y);
+
+                    rotate(&target, rotation_plane, gc_block.modal.g5x_offset.data.rotation);
+
+                    gc_block.values.xyz[X_AXIS] = target.x;
+                    gc_block.values.xyz[Y_AXIS] = target.y;
+                    axis_words.x = axis_words.y = On; // Motion is in both axes.
                 }
 #endif
 
@@ -3347,8 +3422,8 @@ status_code_t gc_execute_block (char *block)
                             gc_block.values.xyz[idx] += gc_state.position[idx];
                         else {  // Absolute mode
 #ifdef ROTATION_ENABLE
-                            if(r_axes.mask && (idx == idx_0 || idx == idx_1))
-                                gc_block.values.xyz[idx] += gc_state.g92_offset.coord.values[idx] + gc_state.modal.tool_length_offset[idx];
+                            if(is_rotated && idx <= Y_AXIS) // G92 offset is already added.
+                                gc_block.values.xyz[idx] += gc_block.modal.g5x_offset.data.coord.values[idx] + gc_state.modal.tool_length_offset[idx];
                             else
 #endif
                                 gc_block.values.xyz[idx] += gc_get_block_offset(&gc_block, idx);
@@ -3378,6 +3453,23 @@ status_code_t gc_execute_block (char *block)
                             if (bit_isfalse(axis_words.mask, bit(--idx)))
                                 coord_system.data.coord.values[idx] = gc_state.position[idx];
                         } while(idx);
+#ifdef ROTATION_ENABLE
+                        if(gc_block.modal.g5x_offset.data.rotation != 0.0f && programmed_axes.x != programmed_axes.y) {
+                            // Only one of the rotated axes is programmed, move along that from the intermediate position.
+                            coord_data_t delta = {
+                                .x = coord_system.data.coord.x - gc_block.values.xyz[X_AXIS],
+                                .y = coord_system.data.coord.y - gc_block.values.xyz[Y_AXIS]
+                            };
+                            rotate(&delta, rotation_plane, -gc_block.modal.g5x_offset.data.rotation);
+                            if(programmed_axes.x)
+                                delta.y = 0.0f;
+                            else
+                                delta.x = 0.0f;
+                            rotate(&delta, rotation_plane, gc_block.modal.g5x_offset.data.rotation);
+                            coord_system.data.coord.x = gc_block.values.xyz[X_AXIS] + delta.x;
+                            coord_system.data.coord.y = gc_block.values.xyz[Y_AXIS] + delta.y;
+                        }
+#endif
                     } else
                         axis_command = AxisCommand_None; // Set to none if no intermediate motion.
                     break;
@@ -3424,6 +3516,29 @@ status_code_t gc_execute_block (char *block)
     } else if (axis_command == AxisCommand_MotionMode) {
 
         gc_parser_flags.motion_mode_changed = gc_block.modal.motion != gc_state.modal.motion;
+
+#ifdef ROTATION_ENABLE
+        // Rotation is around the Z axis, arcs and cycles in the other planes would have to be tilted. This is not supported.
+        if(gc_block.modal.g5x_offset.data.rotation != 0.0f && gc_block.modal.plane_select != PlaneSelect_XY) {
+            if(gc_block.modal.canned_cycle_active)
+                RETURN(Status_GcodeIllegalPlane);
+            switch(gc_block.modal.motion) {
+                case MotionMode_CwArc:
+                case MotionMode_CcwArc:
+                case MotionMode_Threading:
+                case MotionMode_LatheFinishing:
+                case MotionMode_LatheRoughingZ:
+                case MotionMode_LatheRoughingZ1:
+                case MotionMode_LatheRoughingZ2:
+                case MotionMode_LatheRoughingX:
+                case MotionMode_LatheRoughingX1:
+                case MotionMode_LatheRoughingX2:
+                    RETURN(Status_GcodeIllegalPlane);
+                default:
+                    break;
+            }
+        }
+#endif
 
         if (gc_block.modal.motion == MotionMode_Seek) {
             // [G0 Errors]: Axis letter not configured or without real value (done.)
@@ -3854,7 +3969,7 @@ status_code_t gc_execute_block (char *block)
 
 #ifdef ROTATION_ENABLE
                         if(gc_block.modal.g5x_offset.data.rotation != 0.0f)
-                            rotate((coord_data_t *)gc_block.values.ijk, plane, gc_block.modal.g5x_offset.data.rotation);
+                            rotate((coord_data_t *)gc_block.values.ijk, rotation_plane, gc_block.modal.g5x_offset.data.rotation);
 #endif
 
                         // Arc radius from center to target
@@ -3922,6 +4037,16 @@ status_code_t gc_execute_block (char *block)
                         gc_block.values.p *= gc_block.modal.scale_factor.ijk.values[X_AXIS];
                         gc_block.values.q *= gc_block.modal.scale_factor.ijk.values[Y_AXIS];
                     }
+#ifdef ROTATION_ENABLE
+                    if(gc_block.modal.g5x_offset.data.rotation != 0.0f) {
+                        coord_data_t pq = { .x = gc_block.values.p, .y = gc_block.values.q };
+                        rotate(&pq, rotation_plane, gc_block.modal.g5x_offset.data.rotation);
+                        gc_block.values.p = pq.x;
+                        gc_block.values.q = pq.y;
+                        if(gc_block.words.i) // If not programmed I and J are from the previous P and Q, these are already rotated.
+                            rotate((coord_data_t *)gc_block.values.ijk, rotation_plane, gc_block.modal.g5x_offset.data.rotation);
+                    }
+#endif
                     gc_block.words.p = gc_block.words.q = gc_block.words.i = gc_block.words.j = Off;
                     break;
 
@@ -3953,6 +4078,10 @@ status_code_t gc_execute_block (char *block)
                         gc_block.values.ijk[I_VALUE] *= gc_block.modal.scale_factor.ijk.values[X_AXIS];
                         gc_block.values.ijk[J_VALUE] *= gc_block.modal.scale_factor.ijk.values[Y_AXIS];
                     }
+#ifdef ROTATION_ENABLE
+                    if(gc_block.modal.g5x_offset.data.rotation != 0.0f)
+                        rotate((coord_data_t *)gc_block.values.ijk, rotation_plane, gc_block.modal.g5x_offset.data.rotation);
+#endif
                     gc_block.words.i = gc_block.words.j = Off;
                     break;
 
