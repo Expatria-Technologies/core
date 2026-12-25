@@ -220,7 +220,9 @@ or EMI triggering the related interrupt falsely or too many times.
 
 // EXPERIMENTAL OPTIONS
 
-#define ENABLE_PATH_BLENDING Off // Do NOT enable unless working on adding this feature!
+#if !defined ENABLE_PATH_BLENDING || defined __DOXYGEN__
+#define ENABLE_PATH_BLENDING Off // Enable to allow G61.1 and, when a path blending plugin is present, G64.
+#endif
 
 #if !defined ENABLE_ACCELERATION_PROFILES || defined __DOXYGEN__
 #define ENABLE_ACCELERATION_PROFILES Off // Enable to allow G-Code changeable acceleration profiles.

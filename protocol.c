@@ -253,6 +253,10 @@ bool protocol_main_loop (void)
                 else if(*line.data == '\0') // Empty line. For syncing purposes.
                     gc_state.last_error = Status_OK;
                 else if(*line.data == '$') {// grblHAL '$' system command
+#if ENABLE_PATH_BLENDING
+                    if(state_get() == STATE_IDLE)
+                        protocol_motion_flush(MotionFlush_SystemCommand);
+#endif
                     if((gc_state.last_error = system_execute_line(line.data, hal.stream.write)) == Status_LimitsEngaged) {
                         system_raise_alarm(Alarm_LimitsEngaged);
                         grbl.report.feedback_message(Message_CheckLimits);
@@ -331,15 +335,23 @@ bool protocol_main_loop (void)
         // Handle extra command (internal stream)
         if(*xcommand) {
 
-            if(*xcommand == '$') // grblHAL '$' system command
+            if(*xcommand == '$') { // grblHAL '$' system command
+#if ENABLE_PATH_BLENDING
+                if(state_get() == STATE_IDLE)
+                    protocol_motion_flush(MotionFlush_SystemCommand);
+#endif
                 system_execute_line(xcommand, hal.stream.write);
-            else if(state_get() & (STATE_ALARM|STATE_ESTOP|STATE_JOG)) // Everything else is gcode. Block if in alarm, eStop or jog state.
+            } else if(state_get() & (STATE_ALARM|STATE_ESTOP|STATE_JOG)) // Everything else is gcode. Block if in alarm, eStop or jog state.
                 grbl.report.status_message(Status_SystemGClock);
             else // Parse and execute g-code block.
                 gc_execute_block(xcommand);
 
             *xcommand = '\0';
         }
+
+#if ENABLE_PATH_BLENDING
+        protocol_motion_flush(MotionFlush_InputIdle);
+#endif
 
         // If there are no more characters in the input stream buffer to be processed and executed,
         // this indicates that g-code streaming has either filled the planner buffer or has
@@ -359,11 +371,27 @@ bool protocol_main_loop (void)
 }
 
 
+#if ENABLE_PATH_BLENDING
+
+// Requests plugin to queue any motion it holds back. The planner buffer can only be relied on to contain
+// all programmed motion after this has been called.
+void protocol_motion_flush (motion_flush_t reason)
+{
+    if(grbl.on_motion_flush && !ABORTED)
+        grbl.on_motion_flush(reason);
+}
+
+#endif
+
 // Block until all buffered steps are executed or in a cycle state. Works with feed hold
 // during a synchronize call, if it should happen. Also, waits for clean cycle end.
 bool protocol_buffer_synchronize (void)
 {
     bool ok = true;
+
+#if ENABLE_PATH_BLENDING
+    protocol_motion_flush(MotionFlush_Sync);
+#endif
 
     // If system is queued, ensure cycle resumes if the auto start flag is present.
     protocol_auto_cycle_start();

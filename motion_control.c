@@ -87,6 +87,10 @@ void mc_sync_backlash_position (void)
 // code that just test for success (!= 0)  or failure (0).
 status_code_t mc_line (float *target, plan_line_data_t *pl_data)
 {
+#if ENABLE_PATH_BLENDING
+    protocol_motion_flush(MotionFlush_DirectMotion); // Ensure motion held back by a plugin is queued first.
+#endif
+
 #ifdef KINEMATICS_API
     float feed_rate = pl_data->feed_rate;
     pl_data->rate_multiplier = 1.0f;
@@ -209,6 +213,11 @@ status_code_t mc_line (float *target, plan_line_data_t *pl_data)
       } // while(kinematics.segment_line()
 
       pl_data->feed_rate = feed_rate;
+#endif
+
+#if ENABLE_PATH_BLENDING
+        if(pl_data->condition.exact_stop)
+            plan_exact_stop();
 #endif
     }
 
@@ -338,6 +347,12 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
 
         cos_T *= 0.5f;
 
+#if ENABLE_PATH_BLENDING
+        // Only stop at the end of the arc, not after each segment.
+        bool exact_stop = pl_data->condition.exact_stop;
+        pl_data->condition.exact_stop = Off;
+#endif
+
         for (i = 1; i < segments; i++) { // Increment (segments-1).
 
             if (count < N_ARC_CORRECTION) {
@@ -374,6 +389,10 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
             if((status = mc_line(position, pl_data)) != Status_Handled)
                 return status;
         }
+
+#if ENABLE_PATH_BLENDING
+        pl_data->condition.exact_stop = exact_stop;
+#endif
     }
 
     // Ensure last segment arrives at target location.
@@ -463,6 +482,12 @@ FLASHMEM void mc_cubic_b_spline (float *target, plan_line_data_t *pl_data, float
 
     float t = 0.0f, step = BEZIER_MAX_STEP;
 
+#if ENABLE_PATH_BLENDING
+    // Only stop at the end of the spline, not after each segment.
+    bool exact_stop = pl_data->condition.exact_stop;
+    pl_data->condition.exact_stop = Off;
+#endif
+
     while (t < 1.0f) {
 
         // First try to reduce the step in order to make it sufficiently
@@ -536,6 +561,11 @@ FLASHMEM void mc_cubic_b_spline (float *target, plan_line_data_t *pl_data, float
 
         bez_target[X_AXIS] = new_pos0;
         bez_target[Y_AXIS] = new_pos1;
+
+#if ENABLE_PATH_BLENDING
+        if(t >= 1.0f)
+            pl_data->condition.exact_stop = exact_stop;
+#endif
 
         // Bail mid-spline on system abort. Runtime command check already performed by mc_line.
         if(!mc_line(bez_target, pl_data))

@@ -143,6 +143,28 @@ typedef void (*on_macro_return_ptr)(void);
 typedef void (*on_file_demarcate_ptr)(bool start);
 typedef status_code_t (*on_pre_gcode_execute_ptr)(modal_groups_t *commands, parser_state_t *gc_state, parser_block_t *gc_block, spindle_t *spindle);
 
+/*! \brief Reasons for calling grbl.on_motion_flush. */
+typedef enum {
+    MotionFlush_Sync = 0,       //!< The planner buffer is about to be synchronized, all motion has to be queued.
+    MotionFlush_DirectMotion,   //!< A motion is about to be queued via mc_line(), earlier motion has to be queued first.
+    MotionFlush_InputIdle,      //!< No more input to process, motion may be held back only while there is enough queued.
+    MotionFlush_SystemCommand   //!< A $ system command is about to be executed when idle.
+} motion_flush_t;
+
+/*! \brief Pointer to function for queuing motion held back by a plugin.
+
+A plugin that claims grbl.mc_line and/or grbl.mc_arc and holds back motion, e.g. for path blending, must
+set a handler for this. G64 is rejected by the parser when there is no handler.
+
+The handler must queue the held motion by calling the mc_line() and/or mc_arc() it replaced and it must return
+immediately if called while doing so, as those will call it again with reason #MotionFlush_DirectMotion.
+<br>__NOTE:__ Held motion must be discarded, not queued, when hal.driver_reset is called. This happens on a soft reset
+and when motion is cancelled. hal.driver_reset may be called from an interrupt context.
+
+\param reason as a #motion_flush_t enum value.
+*/
+typedef void (*on_motion_flush_ptr)(motion_flush_t reason);
+
 typedef status_code_t (*mc_line_ptr)(float *target, plan_line_data_t *pl_data);
 typedef status_code_t (*mc_arc_ptr)(float *target, plan_line_data_t *pl_data, float *position, float *offset, float radius, plane_t plane, int32_t turns);
 
@@ -283,9 +305,12 @@ typedef struct {
 #if CUTTER_COMP_ENABLE || (LATHE_UVW_OPTION && NGC_EXPRESSIONS_ENABLE)
     on_pre_gcode_execute_ptr on_pre_gcode_execute;              //!< Called before executing parsed gcode block.
 #endif
-#if CUTTER_COMP_ENABLE
-    mc_line_ptr mc_line;
-    mc_arc_ptr mc_arc;
+#if CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
+    mc_line_ptr mc_line;                                        //!< Set to mc_line() by the core before driver_init() is called.
+    mc_arc_ptr mc_arc;                                          //!< Set to mc_arc() by the core before driver_init() is called.
+#endif
+#if ENABLE_PATH_BLENDING
+    on_motion_flush_ptr on_motion_flush;                        //!< Called when motion held back by a plugin has to be queued.
 #endif
     on_laser_ppi_enable_ptr on_laser_ppi_enable;
     on_spindle_select_ptr on_spindle_select;                    //!< Called before spindle is selected, hook in HAL overrides here

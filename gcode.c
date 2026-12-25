@@ -608,8 +608,13 @@ FLASHMEM static modal_restore_actions_t *get_state_restore_commands (gc_modal_t 
 
 #if ENABLE_PATH_BLENDING
         // G61,G61.1,G64
-        if((actions.command.G13 = modal->control != snapshot->modal.control))
+        if((actions.command.G13 = modal->control != snapshot->modal.control ||
+                                   modal->path_tolerance != snapshot->modal.path_tolerance ||
+                                    modal->cam_tolerance != snapshot->modal.cam_tolerance)) {
             modal->control = snapshot->modal.control;
+            modal->path_tolerance = snapshot->modal.path_tolerance;
+            modal->cam_tolerance = snapshot->modal.cam_tolerance;
+        }
 #endif
 
         // G96,G97
@@ -826,10 +831,6 @@ FLASHMEM void gc_init (bool stop)
             if(settings.flags.tool_persistent)
                 gc_state.tool->tool_id = settings.tool_id;
         }
-#if CUTTER_COMP_ENABLE
-        grbl.mc_line = mc_line;
-        grbl.mc_arc = mc_arc;
-#endif
     } else {
 
         coord_data_t tlo;
@@ -877,6 +878,14 @@ FLASHMEM void gc_init (bool stop)
 //        gc_state.modal.plane_select = PlaneSelect_ZX;
 
     set_scaling(&gc_state.modal, 1.0f);
+
+#if CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
+    // Normally set before driver_init() is called so that plugins can claim them, never override here.
+    if(grbl.mc_line == NULL)
+        grbl.mc_line = mc_line;
+    if(grbl.mc_arc == NULL)
+        grbl.mc_arc = mc_arc;
+#endif
 
 #if CUTTER_COMP_ENABLE
 
@@ -1808,12 +1817,15 @@ status_code_t gc_execute_block (char *block)
 #if ENABLE_PATH_BLENDING
                     case 61:
                         word_bit.modal_group.G13 = On;
-                        if (mantissa != 0 || mantissa != 10)
+                        if(!(mantissa == 0 || mantissa == 10))
                             RETURN(Status_GcodeUnsupportedCommand);
                         gc_block.modal.control = mantissa == 0 ? ControlMode_ExactPath : ControlMode_ExactStop;
+                        mantissa = 0; // Set to zero to indicate valid non-integer G command.
                         break;
 
                     case 64:
+                        if(grbl.on_motion_flush == NULL) // [G64 not supported without a path blending plugin]
+                            RETURN(Status_GcodeUnsupportedCommand);
                         word_bit.modal_group.G13 = On;
                         gc_block.modal.control = ControlMode_PathBlending; // G64
                         break;
@@ -3100,15 +3112,34 @@ status_code_t gc_execute_block (char *block)
             RETURN(Status_SettingReadFail);
     }
 
-    // [16. Set path control mode ]: N/A. Only G61. G61.1 and G64 NOT SUPPORTED.
+    // [16. Set path control mode ]: G61, and if path blending is enabled, G61.1 and G64. Otherwise G61.1 and G64 NOT SUPPORTED.
 #if ENABLE_PATH_BLENDING
     if(command_words.G13) { // Check if called in block
+
+  #if CUTTER_COMP_ENABLE
+        if(gc_block.modal.cutter_comp.side) // [Motion may be held back by cutter compensation]
+            RETURN(Status_CutterCompConflict);
+  #endif
+
+        gc_block.modal.path_tolerance = gc_block.modal.cam_tolerance = 0.0f;
+
         if(gc_block.modal.control == ControlMode_PathBlending) {
-            gc_state.path_tolerance = gc_block.words.p ? gc_block.values.p : 0.0f;
-            gc_state.cam_tolerance = gc_block.words.q ? gc_block.values.q : 0.0f;
+
+            if(gc_block.words.p) {
+                if(gc_block.values.p < 0.0f)
+                    RETURN(Status_NegativeValue);
+                gc_block.modal.path_tolerance = gc_block.modal.units_imperial ? gc_block.values.p * MM_PER_INCH : gc_block.values.p;
+            }
+
+            if(gc_block.words.q) {
+                if(gc_block.values.q < 0.0f)
+                    RETURN(Status_NegativeValue);
+                gc_block.modal.cam_tolerance = gc_block.modal.units_imperial ? gc_block.values.q * MM_PER_INCH : gc_block.values.q;
+            } else
+                gc_block.modal.cam_tolerance = gc_block.modal.path_tolerance;
+
             gc_block.words.p = gc_block.words.q = Off;
-        } else
-            gc_state.path_tolerance = gc_state.cam_tolerance = 0.0f;
+        }
     }
 #endif
 
@@ -4725,11 +4756,13 @@ status_code_t gc_execute_block (char *block)
         system_flag_wco_change();
     }
 
-    // [16. Set path control mode ]: G61.1/G64 NOT SUPPORTED
-    // gc_state.modal.control = gc_block.modal.control; // NOTE: Always default.
+    // [16. Set path control mode ]: G61.1/G64 NOT SUPPORTED when path blending is not enabled, then always default.
 #if ENABLE_PATH_BLENDING
-    if(command_words.G13)
+    if(command_words.G13) {
         gc_state.modal.control = gc_block.modal.control;
+        gc_state.modal.path_tolerance = gc_block.modal.path_tolerance;
+        gc_state.modal.cam_tolerance = gc_block.modal.cam_tolerance;
+    }
 #endif
 
     // [17. Set distance mode ]:
@@ -4885,8 +4918,11 @@ status_code_t gc_execute_block (char *block)
         plan_data.output_commands = output_commands;
         plan_data.condition.no_feed_override = gc_state.modal.override_ctrl.feed_rates_disable;
 #if ENABLE_PATH_BLENDING
-        plan_data.cam_tolerance = gc_state.cam_tolerance;
-        plan_data.path_tolerance = gc_state.path_tolerance;
+        plan_data.cam_tolerance = gc_state.modal.cam_tolerance;
+        plan_data.path_tolerance = gc_state.modal.path_tolerance;
+        // NOTE: canned cycles are always run in exact path mode, spindle synchronized motion and probing stops by itself.
+        plan_data.condition.exact_stop = gc_state.modal.control == ControlMode_ExactStop &&
+                                          (gc_state.modal.motion == MotionMode_Seek || motion_is_lasercut(gc_state.modal.motion));
 #endif
 #if PLANNER_ADD_MOTION_MODE
         plan_data.motion_mode = gc_state.modal.motion;
@@ -4902,7 +4938,7 @@ status_code_t gc_execute_block (char *block)
                 //??    gc_state.distance_per_rev = plan_data.feed_rate;
                     // check initial feed rate - fail if zero?
                 }
-#if CUTTER_COMP_ENABLE
+#if CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
                 {
                     status_code_t status;
                     if((status = grbl.mc_line(gc_block.values.xyz, &plan_data)) != Status_Handled)
@@ -4917,7 +4953,7 @@ status_code_t gc_execute_block (char *block)
 
             case MotionMode_Seek:
                 plan_data.condition.rapid_motion = On; // Set rapid motion condition flag.
-#if CUTTER_COMP_ENABLE
+#if CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
                 {
                     status_code_t status;
                     if((status = grbl.mc_line(gc_block.values.xyz, &plan_data)) != Status_Handled)
@@ -4935,7 +4971,7 @@ status_code_t gc_execute_block (char *block)
             case MotionMode_CcwArc:
                 if(gc_state.modal.feed_mode == FeedMode_UnitsPerRev)
                     plan_data.condition.units_per_rev = plan_data.spindle.state.synchronized = On;
-#if CUTTER_COMP_ENABLE
+#if CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
                 {
                     status_code_t status;
                     if((status = grbl.mc_arc(gc_block.values.xyz, &plan_data, gc_state.position, gc_block.values.ijk, gc_block.values.r,
