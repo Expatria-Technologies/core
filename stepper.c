@@ -1254,6 +1254,15 @@ void st_prep_buffer (void)
 #endif
                             prep.last_accel = max(prep.last_accel - accel_var, accel_var);
                         }
+                        // Limit deceleration so that speed is not lost too early, the rest of the distance would then be covered at close to zero speed.
+                        // Not at the lowest speeds, the profile is completed below when it can be stopped from within this time increment.
+                        if((mm_var = mm_remaining - prep.mm_complete) > 0.0f && prep.current_speed > prep.exit_speed &&
+                             prep.current_speed > min(accel_var, pl_block->max_acceleration) * time_var) {
+                            // Constant deceleration needed to reach the exit speed at the end. A jerk limited ramp down to zero acceleration uses 4/3 of this,
+                            // stay at the constant value when the change left is too small for a ramp.
+                            float accel_needed = (prep.current_speed * prep.current_speed - prep.exit_speed * prep.exit_speed) / (2.0f * mm_var);
+                            prep.last_accel = min(prep.last_accel, accel_needed * (4.0f / 3.0f) > accel_var ? accel_needed * (4.0f / 3.0f) : accel_needed);
+                        }
                         speed_var = prep.last_accel * time_var; // Used as delta speed (mm/min)
                     } else
 #endif //ENABLE_JERK_ACCELERATION
@@ -1271,7 +1280,10 @@ void st_prep_buffer (void)
                     // Otherwise, at end of block or end of forced-deceleration.
 #if ENABLE_JERK_ACCELERATION
                     if(prep.jerk) {
-                        time_var = 2.0f * (mm_remaining - prep.mm_complete) / (prep.current_speed + prep.exit_speed);
+                        mm_var = mm_remaining - prep.mm_complete;
+                        // Do not let rounding errors at close to zero speed extend the time.
+                        if(!(prep.current_speed <= speed_var && mm_var <= speed_var * time_var))
+                            time_var = 2.0f * mm_var / (prep.current_speed + prep.exit_speed);
 //                        prep.last_accel = 0.0f;  // reset acceleration variable to 0 for next accel ramp
                     } else
 #endif
