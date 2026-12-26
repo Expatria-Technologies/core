@@ -1275,7 +1275,20 @@ void st_prep_buffer (void)
 //                        prep.last_accel = 0.0f;  // reset acceleration variable to 0 for next accel ramp
                     } else
 #endif
-                    time_var = 2.0f * (mm_remaining - prep.mm_complete) / (prep.current_speed + prep.exit_speed);
+                    {
+                        time_var = 2.0f * (mm_remaining - prep.mm_complete) / (prep.current_speed + prep.exit_speed);
+                        // When the deceleration ends on a segment boundary, float round-off can leave a
+                        // residual speed and distance of a few ULPs (e.g. 9.5e-7 mm/min and 1.2e-7 mm),
+                        // whose ratio gives a meaningless segment time of seconds per step: a feed hold
+                        // then stays in Hold:1 for 15-30 s and the next segments crawl after resume
+                        // (dt_remainder). Decelerating to exit_speed at the block acceleration takes at
+                        // most (current_speed - exit_speed) / acceleration: bound the time to that.
+                        if(prep.current_speed >= prep.exit_speed) {
+                            float time_max = (prep.current_speed - prep.exit_speed) / pl_block->acceleration;
+                            if(time_var > time_max)
+                                time_var = time_max;
+                        }
+                    }
 
                     mm_remaining = prep.mm_complete;
                     prep.current_speed = prep.exit_speed;
@@ -1355,6 +1368,11 @@ void st_prep_buffer (void)
         */
         float step_dist_remaining = prep.steps_per_mm * mm_remaining; // Convert mm_remaining to steps
         uint32_t n_steps_remaining = (uint32_t)ceilf(step_dist_remaining); // Round-up current steps remaining
+
+        // Round-off can add a step when a feed hold ends right at the start of a block, the unsigned step count
+        // below would then wrap around and the motion never end.
+        if(n_steps_remaining > prep.steps_remaining)
+            n_steps_remaining = prep.steps_remaining;
 
         prep_segment->n_step = (uint_fast16_t)(prep.steps_remaining - n_steps_remaining); // Compute number of steps to execute.
 
