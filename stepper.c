@@ -837,6 +837,7 @@ void st_update_plan_block_parameters (bool fast_hold)
                 prep.steps_remaining += steps;
                 block->millimeters += (float)steps / prep.steps_per_mm;
             }
+            prep.current_spindle_rpm = -1.0f; // A pending laser power update may have been dropped, force a new one.
         }
 
         hal.irq_enable();
