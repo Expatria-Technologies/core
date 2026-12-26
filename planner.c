@@ -638,9 +638,18 @@ bool plan_buffer_line (float *target, plan_line_data_t *pl_data)
         } else {
             convert_delta_vector_to_unit_vector(junction_unit_vec);
             float junction_acceleration = limit_acceleration_by_axis_maximum(junction_unit_vec);
-            float sin_theta_d2 = sqrtf(0.5f * (1.0f - junction_cos_theta)); // Trig half angle identity. Always positive.
-            block->max_junction_speed_sqr = max(MINIMUM_JUNCTION_SPEED * MINIMUM_JUNCTION_SPEED,
-                                                  (junction_acceleration * settings.junction_deviation * sin_theta_d2) / (1.0f - sin_theta_d2));
+#ifndef KINEMATICS_API // The radius is not valid for blocks in motor coordinates.
+            if(pl_data->curve_radius > 0.0f)
+                // Arc segment, the angle alone cannot tell a tight curve made of short segments from a gentle one.
+                // Limit the centripetal acceleration from the known radius instead, as Marlin does.
+                block->max_junction_speed_sqr = max(MINIMUM_JUNCTION_SPEED * MINIMUM_JUNCTION_SPEED, junction_acceleration * pl_data->curve_radius);
+            else
+#endif
+            {
+                float sin_theta_d2 = sqrtf(0.5f * (1.0f - junction_cos_theta)); // Trig half angle identity. Always positive.
+                block->max_junction_speed_sqr = max(MINIMUM_JUNCTION_SPEED * MINIMUM_JUNCTION_SPEED,
+                                                      (junction_acceleration * settings.junction_deviation * sin_theta_d2) / (1.0f - sin_theta_d2));
+            }
         }
     }
 

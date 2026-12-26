@@ -303,6 +303,20 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
         float linear_per_segment = (target[plane.axis_linear] - position[plane.axis_linear]) / segments;
 #endif
 
+        // Radius of curvature of the path, larger than the arc radius when other axes are moving too (helix).
+        float curve_radius = theta_per_segment * radius, travel_sqr = 0.0f;
+#if N_AXIS > 3
+        idx = N_AXIS;
+        do {
+            idx--;
+            if(!(idx == plane.axis_0 || idx == plane.axis_1))
+                travel_sqr += linear_per_segment[idx] * linear_per_segment[idx];
+        } while(idx);
+#else
+        travel_sqr = linear_per_segment * linear_per_segment;
+#endif
+        curve_radius = radius * (1.0f + travel_sqr / (curve_radius * curve_radius));
+
     /* Vector rotation by transformation matrix: r is the original vector, r_T is the rotated vector,
        and phi is the angle of rotation. Solution approach by Jens Geisler.
            r_T = [cos(phi) -sin(phi);
@@ -373,7 +387,11 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
             // Bail mid-circle on system abort. Runtime command check already performed by mc_line.
             if((status = mc_line(position, pl_data)) != Status_Handled)
                 return status;
+
+            pl_data->curve_radius = curve_radius; // Known from the second segment on, the first may start at a corner.
         }
+
+        pl_data->curve_radius = 0.0f;
     }
 
     // Ensure last segment arrives at target location.

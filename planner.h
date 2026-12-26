@@ -151,6 +151,7 @@ typedef struct {
 //    void *parameters;             // TODO: pointer to extra parameters, for canned cycles and threading?
     char *message;         // Message to be displayed when block is executed.
     volatile output_command_t *output_commands;
+    float curve_radius;             // Radius of curvature when the motion is a segment of an arc, 0 if not.
 } plan_line_data_t;
 
 
