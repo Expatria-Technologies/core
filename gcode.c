@@ -2145,6 +2145,8 @@ status_code_t gc_execute_block (char *block)
                     case 'L':
                         if (mantissa > 0)
                             RETURN(Status_GcodeCommandValueNotInteger);
+                        if(!isnan(value) && int_value > 255) // Negative values are rejected below.
+                            RETURN(Status_GcodeValueOutOfRange);
                         word_bit.parameter.l = On;
                         gc_block.values.l = isnan(value) ? 0xFF : (uint8_t)int_value;
                         break;
@@ -3169,7 +3171,7 @@ status_code_t gc_execute_block (char *block)
             // [G10 L0 Errors]:  No tool table or tool in spindle.
             // [G10 L1, L10, L11 Errors]: P must be 0 to grbl.tool_table.n_tools. Axis words or R word missing.
 
-            uint8_t p_value = 0;
+            int32_t p_value = 0;
 
             if(gc_block.values.l > 0) {
 
@@ -3182,11 +3184,17 @@ status_code_t gc_execute_block (char *block)
                 if(gc_block.values.p < 0.0f)
                     RETURN(Status_NegativeValue);
 
+                if(!isintf(gc_block.values.p))
+                    RETURN(Status_GcodeCommandValueNotInteger); // [P word is not an integer]
+
+                if(gc_block.values.p >= (float)MAX_TOOL_NUMBER)
+                    RETURN(Status_GcodeValueOutOfRange); // [P word does not fit in an int32_t]
+
 #if CUTTER_COMP_ENABLE
                 if(!(gc_block.values.l == 2 || gc_block.values.l == 20) && gc_block.modal.cutter_comp.side)
                     RETURN(Status_CutterCompConflict);
 #endif
-                p_value = (uint8_t)truncf(gc_block.values.p); // Convert p value to int.
+                p_value = (int32_t)truncf(gc_block.values.p); // Convert p value to int.
             }
 
             switch(gc_block.values.l) {
@@ -3867,8 +3875,8 @@ status_code_t gc_execute_block (char *block)
 
                         gc_block.words.r = Off;
 
-                        if(isequal_position_vector(gc_state.position, gc_block.values.xyz))
-                            RETURN(Status_GcodeInvalidTarget); // [Invalid target]
+                        if(x == 0.0f && y == 0.0f)
+                            RETURN(Status_GcodeInvalidTarget); // [Invalid target, no center can be found when the start and end points in the plane are the same]
 
                         // Convert radius value to proper units.
                         if(gc_block.modal.units_imperial)

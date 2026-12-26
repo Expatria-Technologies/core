@@ -808,25 +808,10 @@ void st_rpm_changed (float rpm)
     prep.current_spindle_rpm = rpm;
 }
 
-// Returns true if motion can continue from one block in the other without a noticeable change of direction.
-static bool st_same_direction (st_block_t *a, st_block_t *b)
-{
-    uint_fast8_t idx = N_AXIS;
-
-    if(a != b) do {
-        idx--;
-        float ra = (float)a->steps.value[idx] / (float)a->step_event_count, rb = (float)b->steps.value[idx] / (float)b->step_event_count;
-        if(fabsf((a->direction.mask & bit(idx) ? -ra : ra) - (b->direction.mask & bit(idx) ? -rb : rb)) > 0.02f)
-            return false;
-    } while(idx);
-
-    return true;
-}
-
 // Called by planner_recalculate() when the executing block is updated by the new plan.
 void st_update_plan_block_parameters (bool fast_hold)
 {
-    // Block being prepped, not set if completed. It may already have been flagged for reload.
+    // Block being prepped, NULL if at start of a new block. It may already have been flagged for reload.
     plan_block_t *block = pl_block ? pl_block : (prep.recalculate.velocity_profile ? plan_get_current_block() : NULL);
 
     if(fast_hold) { // NOTE: experimental code!
@@ -835,28 +820,24 @@ void st_update_plan_block_parameters (bool fast_hold)
 
         segment_t *head = (segment_t *)segment_buffer.head;
 
-        // Segments can not be dropped when the block they belong to is completed, it is not possible to go back to it.
-        if((exec_fast_hold = segment_buffer.head->next == segment_buffer.tail && block)) {
+        if((exec_fast_hold = block && segment_buffer.head->next == segment_buffer.tail)) {
             segment_buffer.head = segment_buffer.tail->next;
             if(st.step_count < 3 || st.step_count < (st.exec_segment->n_step >> 3))
                 segment_buffer.head = segment_buffer.head->next;
             while(segment_buffer.head->next != head && segment_buffer.head->ramp_type == Ramp_Decel)
                 segment_buffer.head = segment_buffer.head->next;
-            // Deceleration is in the block being prepped, keep the segments up to it if that has another direction.
-            while(segment_buffer.head->next != head && !st_same_direction(segment_buffer.head->exec_block, st_prep_block))
+            // Only drop segments that belong to the block being prepped...
+            while(segment_buffer.head->next != head && segment_buffer.head->next->exec_block != st_prep_block)
                 segment_buffer.head = segment_buffer.head->next;
             prep.current_speed = segment_buffer.head->current_rate;
             segment_buffer.head = segment_buffer.head->next;
-
-            // Hand the steps of the dropped segments back to the block or it will end too early, at too high speed.
-            uint32_t steps = 0;
-            segment_t *segment = (segment_t *)segment_buffer.head;
-            while(segment != head) {
-                steps += segment->n_step >> segment->amass_level;
-                segment = segment->next;
+            // ...and hand their steps back to it, or it will end too early and the next block will be entered at speed.
+            for(segment_t *segment = (segment_t *)segment_buffer.head; segment != head; segment = segment->next) {
+                uint32_t steps = segment->n_step >> segment->amass_level;
+                prep.steps_remaining += steps;
+                block->millimeters += (float)steps / prep.steps_per_mm;
             }
-            prep.steps_remaining += steps;
-            block->millimeters += (float)steps / prep.steps_per_mm;
+            prep.current_spindle_rpm = -1.0f; // A pending laser power update may have been dropped, force a new one.
         }
 
         hal.irq_enable();
