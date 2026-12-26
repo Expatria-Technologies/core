@@ -1005,7 +1005,7 @@ static float jerk_brake_distance (float v, float a, float vt, float amax, float 
         d = t * (v + t * (0.5f * a - jerk * t * (1.0f / 6.0f)));
         v += 0.5f * a * t;
         a = 0.0f;
-    } else if(v <= vt)
+    } else if(v - vt <= (vt > 0.0f ? 1e-5f * vt + 1e-3f : 0.0f)) // Braking distance is very sensitive to round-off here.
         return -1.0f;
 
     float a0 = -a, ap;
@@ -1130,7 +1130,7 @@ static bool jerk_check_limits (float v, float a, float mm_left, jerk_limit_t *li
 // to zero first. If brake is set speed is never increased toward vt.
 static float jerk_step (float v, float a, float vt, bool brake, float *time_var, bool *reached)
 {
-    float vs = v + 0.5f * a * fabsf(a) / prep.jmax, eps = vt * 1e-4f + 0.5f; // Speed when acceleration is ramped to zero.
+    float vs = v + 0.5f * a * fabsf(a) / prep.jmax, eps = vt * 1e-5f + 0.01f; // Speed when acceleration is ramped to zero.
 
     *reached = false;
 
@@ -1425,9 +1425,23 @@ static float jerk_sub_step (float time_var, float *mm_remaining, jerk_limit_t *l
     float v = prep.current_speed, a = prep.accel, a1, t = time_var, d, vt = prep.maximum_speed;
 
     if(prep.hold && *mm_remaining - prep.hold_mm < 1e-4f && v < 60.0f) { // Feed hold stop point reached.
+        if(a < 0.0f && v > 0.0f) {
+            // Ramp what is left of the deceleration down to zero, it takes several ms to cover the last 1e-4 mm.
+            t = 2.0f * v / -a;
+            if(t > time_var) {
+                a1 = a * (1.0f - time_var / t);
+                d = min(jerk_step_distance(v, a, a1, time_var), 0.5f * max(*mm_remaining - prep.hold_mm, 0.0f));
+                *mm_remaining -= d;
+                prep.current_speed = max(v + 0.5f * (a + a1) * time_var, 0.0f);
+                prep.accel = a1;
+                prep.ramp_type = Ramp_Decel;
+                return time_var;
+            }
+        } else
+            t = 0.0f;
         prep.mm_complete = *mm_remaining;
         prep.current_speed = prep.accel = 0.0f;
-        return 0.0f;
+        return t;
     }
 
     if(prep.braking && *mm_remaining - prep.brake_limit.mm < 1e-4f)
