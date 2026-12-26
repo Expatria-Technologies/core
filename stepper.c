@@ -102,10 +102,42 @@ typedef struct {
     bool settle; // Acceleration has to be zero at that position, set when lower axis limits apply from there on.
 } jerk_limit_t;
 
+// How the list of limits ahead ends.
+typedef enum {
+    JerkEnd_None = 0, // Not at the end yet, blocks further ahead have not been looked at.
+    JerkEnd_Buffer,   // End of the planner buffer.
+    JerkEnd_Group,    // Next block has lower axis limits or a trapezoidal profile.
+    JerkEnd_Full      // No room for more limits.
+} jerk_end_t;
+
+typedef struct {
+    plan_block_t *block;    // Block the limit is at the entry of.
+    float mm;               // Distance from the end of the current block (mm).
+    float speed;            // (mm/min)
+} jerk_ahead_limit_t;
+
 #define JERK_MAX_LIMITS 12 // Max number of speed limits tracked, if there are more a stop is planned at the last one.
 #define JERK_MAX_GROUPS 6  // Max number of consecutive groups of blocks with falling axis limits tracked.
+#define JERK_MAX_REUSE 32  // Max number of blocks the list of limits is carried over, bounds accumulated round-off.
 #define JERK_MM_TOLERANCE 1e-4f // Tolerance for meeting limits (mm).
 #define JERK_MIN_STEP (DT_SEGMENT * 1e-4f) // Shortest sub-step (min), ensures time always advances.
+
+// List of successively lower speed limits ahead, kept between segments and blocks.
+typedef struct {
+    plan_block_t *block;    // Block the list starts from, NULL if the list is not valid.
+    uint32_t block_num;     // and its number.
+    plan_block_t *last;     // Last block in the planner buffer when the list was updated.
+    plan_block_t *scanned;  // Last block looked at.
+    float mm;               // Distance from the end of the first block to the end of the last block looked at (mm).
+    float amax, jerk;       // Levels the list is valid for.
+    float speed;            // Only limits below this speed are in the list (mm/min).
+    float end_speed;        // Speed limit at the end of the last block looked at, valid when end is set (mm/min).
+    jerk_end_t end;
+    bool open;              // Blocks added later may change end_speed.
+    uint_fast8_t reused;    // Number of blocks the list has been carried over.
+    uint_fast8_t n;
+    jerk_ahead_limit_t limit[JERK_MAX_LIMITS - 1];
+} jerk_ahead_t;
 #endif
 
 // Segment preparation data struct. Contains all the necessary information to compute new segments
@@ -122,6 +154,8 @@ DCRAM static struct {
     float amax;                 // Acceleration limit used for the current block (mm/min^2).
     float jmax;                 // Jerk limit used for the current block (mm/min^3).
     jerk_limit_t brake_limit;
+    uint32_t block_num;         // Incremented for each block loaded.
+    jerk_ahead_t ahead[2];      // Limits ahead, for the levels of the current block and for those carried over from the previous.
 #endif
     float dt_remainder;
     uint32_t steps_remaining;
@@ -828,6 +862,14 @@ void st_rpm_changed (float rpm)
     prep.current_spindle_rpm = rpm;
 }
 
+// Called by plan_cycle_reinitialize() when blocks already in the planner buffer may have been changed.
+void st_plan_changed (void)
+{
+#if ENABLE_JERK_ACCELERATION
+    prep.ahead[0].block = prep.ahead[1].block = NULL; // Collect speed limits anew.
+#endif
+}
+
 // Called by planner_recalculate() when the executing block is updated by the new plan.
 void st_update_plan_block_parameters (bool fast_hold)
 {
@@ -1122,100 +1164,217 @@ static inline float jerk_entry_speed (plan_block_t *block)
     return sqrtf(block->condition.jerk ? block->max_entry_speed_sqr : block->entry_speed_sqr);
 }
 
-// Collects the speed limits ahead: successively lower junction limits, the end of the buffer (zero speed), the entry to
-// blocks with lower axis limits or a trapezoidal profile and the feed hold stop point.
-static uint_fast8_t jerk_collect_limits (jerk_limit_t *limit, float amax, float jerk)
+// Returns true if a block starts a new group: it has lower axis limits than the blocks before it or a trapezoidal profile.
+static inline bool jerk_starts_group (plan_block_t *block, float amax, float jerk)
+{
+    return !block->condition.jerk || block->max_acceleration < amax * 0.9999f || block->jerk < jerk * 0.9999f;
+}
+
+// Speed a block that starts a new group can be entered at. Divides the blocks from there on into groups, a new group
+// starts when acceleration or jerk has to be lowered, then works back through them.
+// Sets *open when blocks added later may change the result.
+static float jerk_group_entry_speed (plan_block_t *block, plan_block_t *last, float amax, float jerk, bool *open)
 {
     struct {
         plan_block_t *block;
         float amax, jerk;
     } group[JERK_MAX_GROUPS];
 
-    uint_fast8_t n = 0, g = 0, n_groups = 1;
-    float d, v, lim, horizon, end_speed = -1.0f;
-    plan_block_t *block = pl_block, *last = sys.step_control.execute_sys_motion ? pl_block : plan_get_recent_block();
+    uint_fast8_t n_groups = 0;
+    float d = 0.0f, horizon = 0.0f, v, lim, end_speed = -1.0f;
     plan_block_t *end = NULL; // Block following the last group.
 
-    prep.maximum_speed = prep.target_feed = plan_compute_profile_nominal_speed(pl_block);
-    prep.amax = group[0].amax = amax;
-    prep.jmax = group[0].jerk = jerk;
-    group[0].block = pl_block;
-
-    // Divide the blocks ahead into groups, a new group starts when acceleration or jerk has to be lowered.
-    d = 0.0f;
-    v = max(prep.maximum_speed, prep.current_speed);
-    horizon = pl_block->millimeters + jerk_horizon(v, prep.amax, prep.jmax);
+    *open = false;
 
     while(true) {
-        if(block == last) {
-            end_speed = 0.0f;
-            break;
-        }
-        block = block->next;
-        if(d > horizon) // Nothing from here on can matter.
-            break;
         if(!block->condition.jerk) { // Trapezoidal blocks are entered at their planned entry speed.
+            *open = true;
             end = block;
             end_speed = jerk_entry_speed(block);
             break;
         }
-        if(block->max_acceleration < group[g].amax * 0.9999f || block->jerk < group[g].jerk * 0.9999f) {
-            if(n_groups == JERK_MAX_GROUPS) {
+        if(n_groups == 0 || jerk_starts_group(block, amax, jerk)) {
+            if(n_groups == JERK_MAX_GROUPS - 1) {
                 end = block;
                 end_speed = 0.0f;
                 break;
             }
-            g = n_groups++;
-            group[g].block = block;
-            group[g].amax = min(group[g - 1].amax, jerk_level(block, false));
-            group[g].jerk = min(group[g - 1].jerk, jerk_level(block, true));
+            group[n_groups].block = block;
+            group[n_groups].amax = amax = min(amax, jerk_level(block, false));
+            group[n_groups++].jerk = jerk = min(jerk, jerk_level(block, true));
             d = 0.0f;
-            horizon = jerk_horizon(jerk_entry_speed(block), group[g].amax, group[g].jerk);
+            horizon = jerk_horizon(jerk_entry_speed(block), amax, jerk);
         }
         d += block->millimeters;
+        if(block == last) {
+            *open = true;
+            end_speed = 0.0f;
+            break;
+        }
+        if(d > horizon) // Nothing from here on can matter.
+            break;
+        block = block->next;
     }
 
-    // Work back through the groups to find the speed each can be entered at.
-    while(g) {
-        amax = group[g].amax;
-        jerk = group[g].jerk;
-        block = group[g].block;
+    while(n_groups--) {
+        amax = group[n_groups].amax;
+        jerk = group[n_groups].jerk;
+        block = group[n_groups].block;
         v = jerk_entry_speed(block);
         horizon = jerk_horizon(v, amax, jerk);
         d = 0.0f;
         do {
             d += block->millimeters;
             block = block == last ? NULL : block->next;
-            if(block == end || block == NULL)
-                lim = end_speed;
-            else
-                lim = jerk_entry_speed(block);
+            lim = block == end || block == NULL ? end_speed : jerk_entry_speed(block);
             if(lim >= 0.0f && lim < v)
                 v = min(v, jerk_reach_speed(lim, d, amax, jerk));
         } while(block && block != end && d <= horizon);
-        end = group[g--].block;
+        end = group[n_groups].block;
         end_speed = v;
     }
 
-    // Collect the limits for the group being executed.
-    d = 0.0f;
-    v = prep.maximum_speed * 0.999999f;
-    block = pl_block;
-    horizon = pl_block->millimeters + jerk_horizon(max(prep.maximum_speed, prep.current_speed), prep.amax, prep.jmax);
+    return end_speed;
+}
 
-    do {
-        block = block == last ? NULL : block->next;
-        bool at_end = block == end || block == NULL;
-        lim = at_end ? end_speed : jerk_entry_speed(block);
-        if(lim >= 0.0f && (lim < v || (at_end && block))) {
-            limit[n].mm = -d;
-            limit[n].speed = v = n == JERK_MAX_LIMITS - 1 ? 0.0f : lim;
-            limit[n++].settle = at_end && block != NULL;
+// Starts a new list at the current block.
+static void jerk_ahead_start (jerk_ahead_t *ahead, plan_block_t *last, float speed)
+{
+    ahead->block = ahead->scanned = pl_block;
+    ahead->block_num = prep.block_num;
+    ahead->last = last;
+    ahead->amax = prep.amax;
+    ahead->jerk = prep.jmax;
+    ahead->speed = speed;
+    ahead->mm = 0.0f;
+    ahead->end = JerkEnd_None;
+    ahead->n = ahead->reused = 0;
+}
+
+// Scans the blocks not yet looked at, up to the horizon, and adds the limits found to the list.
+static void jerk_ahead_scan (jerk_ahead_t *ahead, float horizon)
+{
+    float lim, v = ahead->n ? ahead->limit[ahead->n - 1].speed : ahead->speed;
+
+    while(ahead->end == JerkEnd_None && v > 0.0f && ahead->mm <= horizon) {
+
+        plan_block_t *block = ahead->scanned->next;
+
+        if(ahead->scanned == ahead->last) {
+            ahead->end = JerkEnd_Buffer;
+            ahead->end_speed = 0.0f;
+        } else if(jerk_starts_group(block, ahead->amax, ahead->jerk)) {
+            ahead->end = JerkEnd_Group;
+            ahead->end_speed = jerk_group_entry_speed(block, ahead->last, ahead->amax, ahead->jerk, &ahead->open);
+        } else {
+            if((lim = jerk_entry_speed(block)) < v) {
+                if(ahead->n == JERK_MAX_LIMITS - 1) { // No room for more, plan for a stop here.
+                    ahead->end = JerkEnd_Full;
+                    ahead->end_speed = 0.0f;
+                    break;
+                }
+                ahead->limit[ahead->n].block = block;
+                ahead->limit[ahead->n].mm = ahead->mm;
+                ahead->limit[ahead->n++].speed = v = lim;
+            }
+            ahead->scanned = block;
+            ahead->mm += block->millimeters;
         }
-        if(at_end || v == 0.0f || n == JERK_MAX_LIMITS)
-            break;
-        d += block->millimeters;
-    } while(d <= horizon);
+    }
+}
+
+// Carries the list over to the next block. Limits hidden by one that has now been passed have to be added.
+// Returns false if that is not possible.
+static bool jerk_ahead_advance (jerk_ahead_t *ahead)
+{
+    if(ahead->block->next != pl_block || ahead->scanned == ahead->block || ahead->end == JerkEnd_Full || ++ahead->reused > JERK_MAX_REUSE)
+        return false;
+
+    uint_fast8_t i, n = 0, passed = ahead->n && ahead->limit[0].block == pl_block;
+
+    ahead->mm -= pl_block->millimeters;
+    for(i = 0; i < ahead->n; i++)
+        ahead->limit[i].mm -= pl_block->millimeters;
+
+    if(passed) {
+
+        jerk_ahead_limit_t found[JERK_MAX_LIMITS - 1];
+        plan_block_t *block = pl_block, *next_limit = ahead->n > 1 ? ahead->limit[1].block : NULL;
+        float lim, d = 0.0f, v = ahead->speed;
+
+        while(block != ahead->scanned && (block = block->next) != next_limit) {
+            if((lim = jerk_entry_speed(block)) < v) {
+                if(n + ahead->n - 1 == JERK_MAX_LIMITS - 1)
+                    return false;
+                found[n].block = block;
+                found[n].mm = d;
+                found[n++].speed = v = lim;
+                if(lim <= ahead->limit[0].speed) // None of the hidden limits are lower than the one passed.
+                    break;
+            }
+            d += block->millimeters;
+        }
+
+        memmove(&ahead->limit[n], &ahead->limit[1], (ahead->n - 1) * sizeof(jerk_ahead_limit_t));
+        memcpy(ahead->limit, found, n * sizeof(jerk_ahead_limit_t));
+        ahead->n += n - 1;
+    }
+
+    ahead->block = pl_block;
+    ahead->block_num = prep.block_num;
+
+    return true;
+}
+
+// Collects the speed limits ahead: successively lower junction limits, the end of the buffer (zero speed), the entry to
+// blocks with lower axis limits or a trapezoidal profile and the feed hold stop point.
+// The limits only change when blocks are added or replanned, so the list is kept and just the blocks that have not been
+// looked at before are scanned.
+static uint_fast8_t jerk_collect_limits (jerk_ahead_t *ahead, jerk_limit_t *limit, float amax, float jerk)
+{
+    uint_fast8_t n = 0, i;
+    float v, horizon;
+    plan_block_t *last = sys.step_control.execute_sys_motion ? pl_block : plan_get_recent_block();
+
+    prep.maximum_speed = prep.target_feed = plan_compute_profile_nominal_speed(pl_block);
+    prep.amax = amax;
+    prep.jmax = jerk;
+
+    v = prep.maximum_speed * 0.999999f;
+    horizon = pl_block->millimeters + jerk_horizon(max(prep.maximum_speed, prep.current_speed), amax, jerk);
+
+    if(!(ahead->block && !sys.step_control.execute_sys_motion && ahead->amax == amax && ahead->jerk == jerk && v <= ahead->speed &&
+          (ahead->block_num == prep.block_num || (ahead->block_num + 1 == prep.block_num && jerk_ahead_advance(ahead)))))
+        jerk_ahead_start(ahead, last, v);
+    else if(ahead->last != last) { // Blocks added.
+        ahead->last = last;
+        if(ahead->end == JerkEnd_Buffer || (ahead->end == JerkEnd_Group && ahead->open))
+            ahead->end = JerkEnd_None;
+    }
+
+    jerk_ahead_scan(ahead, horizon);
+
+    if(ahead->end == JerkEnd_Full && v < ahead->speed) { // Make room by leaving out limits that no longer matter.
+        jerk_ahead_start(ahead, last, v);
+        jerk_ahead_scan(ahead, horizon);
+    }
+
+    if(sys.step_control.execute_sys_motion)
+        ahead->block = NULL;
+
+    for(i = 0; i < ahead->n && ahead->limit[i].mm <= horizon; i++) {
+        if(ahead->limit[i].speed < v) {
+            limit[n].mm = -ahead->limit[i].mm;
+            limit[n].speed = ahead->limit[i].speed;
+            limit[n++].settle = false;
+        }
+    }
+
+    if(ahead->end != JerkEnd_None && ahead->mm <= horizon) {
+        limit[n].mm = -ahead->mm;
+        limit[n].speed = ahead->end_speed;
+        limit[n++].settle = ahead->end == JerkEnd_Group;
+    }
 
     if(prep.hold) {
         if(n && limit[n - 1].settle && prep.hold_mm < limit[n - 1].mm)
@@ -1235,13 +1394,13 @@ static uint_fast8_t jerk_get_limits (jerk_limit_t *limit)
 {
     float amax = jerk_level(pl_block, false), jerk = jerk_level(pl_block, true),
           amax_prev = prep.amax, jerk_prev = prep.jmax;
-    uint_fast8_t n = jerk_collect_limits(limit, amax, jerk);
+    uint_fast8_t n = jerk_collect_limits(&prep.ahead[0], limit, amax, jerk);
 
     // Going to a higher level is optional. Stay at the previous one while braking that was planned with it and that
     // passes through this block to a block with lower limits is in progress.
     if((amax > amax_prev || jerk > jerk_prev) && amax_prev > 0.0f && jerk_prev > 0.0f &&
         !jerk_check_limits(prep.current_speed, prep.accel, pl_block->millimeters + 3.0f * JERK_MM_TOLERANCE, limit, n, JerkMeet_Land))
-        n = jerk_collect_limits(limit, min(amax, amax_prev), min(jerk, jerk_prev));
+        n = jerk_collect_limits(&prep.ahead[1], limit, min(amax, amax_prev), min(jerk, jerk_prev));
 
     // Release braking if its limit is gone, e.g. new blocks were added after the last one.
     uint_fast8_t i = n;
@@ -1491,6 +1650,7 @@ void st_prep_buffer (void)
 
 #if ENABLE_JERK_ACCELERATION
                 bool was_jerk = prep.jerk;
+                prep.block_num++;
                 if((prep.jerk = pl_block->condition.jerk)) {
                     // Speed and acceleration carry over, stop points are measured from the end of the new block.
                     prep.hold_mm += pl_block->millimeters;

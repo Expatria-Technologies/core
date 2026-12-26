@@ -706,6 +706,7 @@ uint_fast16_t plan_get_block_buffer_available (void)
 void plan_cycle_reinitialize (void)
 {
     // Re-plan from a complete stop. Reset planner entry speeds and buffer planned pointer.
+    st_plan_changed();
     st_update_plan_block_parameters(false);
     if((block_buffer.planned = block_buffer.tail) != block_buffer.head)
         planner_recalculate();
