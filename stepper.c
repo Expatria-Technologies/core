@@ -1369,6 +1369,11 @@ void st_prep_buffer (void)
         float step_dist_remaining = prep.steps_per_mm * mm_remaining; // Convert mm_remaining to steps
         uint32_t n_steps_remaining = (uint32_t)ceilf(step_dist_remaining); // Round-up current steps remaining
 
+        // Round-off can add a step when a feed hold ends right at the start of a block, the unsigned step count
+        // below would then wrap around and the motion never end.
+        if(n_steps_remaining > prep.steps_remaining)
+            n_steps_remaining = prep.steps_remaining;
+
         prep_segment->n_step = (uint_fast16_t)(prep.steps_remaining - n_steps_remaining); // Compute number of steps to execute.
 
         // Bail if we are at the end of a feed hold and don't have a step to execute.
