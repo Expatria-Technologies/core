@@ -434,50 +434,50 @@ corresponding \a words (#parameter_words_t) union holds which parameters were fo
 __NOTE:__ Avoid using single-meaning words in user defined M-codes.
 */
 typedef struct {
-    float d;                        //!< Max spindle RPM in Constant Surface Speed Mode (G96).
-    float e;                        //!< Thread taper length (G76), M67 output number.
-    float f;                        //!< Feed rate - single-meaning word.
-    float h;                        //!< Tool number or number of G76 thread spring passes.
-    float ijk[3];                   //!< I,J,K Axis arc offsets.
-    float k;                        //!< G33 distance per revolution.
-    float m;                        //!< G65 argument.
-    float p;                        //!< G10, 664 or dwell parameters.
-    float q;                        //!< User defined M-code parameter, M67 output value, G64 naive CAM tolerance, G83 delta increment.
-    float r;                        //!< Arc radius or retract position.
-    float s;                        //!< Spindle speed - single-meaning word.
-    float t;                        //!< Tool selection - single-meaning word.
+    int32_t $;          //!< Spindle id - single-meaning word. Must be first.
+    float d;            //!< Max spindle RPM in Constant Surface Speed Mode (G96).
+    float e;            //!< Thread taper length (G76), M67 output number.
+    float f;            //!< Feed rate - single-meaning word.
+    float h;            //!< Tool number or number of G76 thread spring passes.
+    float ijk[3];       //!< I,J,K Axis arc offsets.
+    float k;            //!< G33 distance per revolution.
+    float m;            //!< G65 argument.
+    float p;            //!< G10, 664 or dwell parameters.
+    float q;            //!< User defined M-code parameter, M67 output value, G64 naive CAM tolerance, G83 delta increment.
+    float r;            //!< Arc radius or retract position.
+    float s;            //!< Spindle speed - single-meaning word.
+    float t;            //!< Tool selection - single-meaning word.
 #ifndef A_AXIS
-    float a;                        //!< G65 argument.
+    float a;            //!< G65 argument.
 #endif
 #ifndef B_AXIS
-    float b;                        //!< G65 argument.
+    float b;            //!< G65 argument.
 #endif
 #ifndef C_AXIS
-    float c;                        //!< G65 argument.
+    float c;            //!< G65 argument.
 #endif
 #ifndef U_AXIS
-    float u;                        //!< G65 argument.
+    float u;            //!< G65 argument.
 #endif
 #ifndef V_AXIS
-    float v;                        //!< G65 argument.
+    float v;            //!< G65 argument.
 #endif
 #ifndef W_AXIS
-    float w;                        //!< G65 argument.
+    float w;            //!< G65 argument.
 #endif
-    float xyz[N_AXIS];              //!< X,Y,Z (and A,B,C,U,V when enabled) translational axes.
+    float xyz[N_AXIS];  //!< X,Y,Z (and A,B,C,U,V when enabled) translational axes.
 #if LATHE_UVW_OPTION
-    float uvw[3];                   //!< U,V,W lathe mode incremental mode motion.
+    float uvw[3];       //!< U,V,W lathe mode incremental mode motion.
 #endif
-    int32_t $;                      //!< Spindle id - single-meaning word
-    int32_t n;                      //!< Line number - single-meaning word. NOTE: LinuxCNC allows real numbers.
-    uint32_t o;                     //!< Subroutine identifier - single-meaning word.
-    uint32_t l;                     //!< G10, G65, G66 or canned cycles parameters.
+    int32_t n;          //!< Line number - single-meaning word. NOTE: LinuxCNC allows real numbers.
+    uint32_t o;         //!< Subroutine identifier - single-meaning word.
+    uint32_t l;         //!< G10, G65, G66 or canned cycles parameters.
 } gc_values_t;
 
 //! Parameter words found by parser - do NOT change order!
 typedef union {
-    uint32_t mask;      //!< All flags as a bitmap.
-    uint32_t value;     //!< Synonymous with \a mask.
+    uint32_t mask;     //!< All flags as a bitmap.
+    uint32_t value;    //!< Synonymous with \a mask.
     struct {
         uint32_t $ :1, //!< Spindle id.
                  a :1, //!< A-axis or G65 argument.
@@ -567,7 +567,9 @@ typedef struct {
     tool_offset_mode_t tool_offset_mode; //!< {G43,G43.1,G49}
     coord_system_t g5x_offset;           //!< {G54,G55,G56,G57,G58,G59,G59.1,G59.2,G59.3}
 #if ENABLE_PATH_BLENDING
-    control_mode_t control;              //!< {G61} NOTE: Don't track. Only default supported.
+    control_mode_t control;              //!< {G61,G61.1,G64}
+    float path_tolerance;                //!< {G64} Path blending tolerance in mm, 0 if not specified.
+    float cam_tolerance;                 //!< {G64} Naive CAM tolerance in mm, same as path_tolerance if not specified.
 #endif
     program_flow_t program_flow;         //!< {M0,M1,M2,M30,M60}
     coolant_state_t coolant;             //!< {M7,M8,M9}
@@ -717,10 +719,6 @@ typedef struct {
     float feed_rate;                //!< Millimeters/min
     float distance_per_rev;         //!< Millimeters/rev
     float position[N_AXIS];         //!< Where the interpreter considers the tool to be at this point in the code
-#if ENABLE_PATH_BLENDING
-    float path_tolerance;           //!< Path blending tolerance
-    float cam_tolerance;            //!< Naive CAM tolerance
-#endif
     line_number_t line_number;      //!< Last line number sent
     tool_id_t tool_pending;         //!< Tool to be selected on next M6
     tool_id_t g43_pending;          //!< Tool offset from tool in tool table to be applied on M6 completed, set when G43 is in block with M6
@@ -756,7 +754,8 @@ typedef struct {
     gc_modal_t modal;                   //!< The current modal state is copied here before parsing starts.
     spindle_modal_t spindle_modal;
     gc_values_t values;                 //!< Parameter values for block.
-    parameter_words_t words;            //!< Bitfield for tracking found parameter values.
+    parameter_words_t words;            //!< Bitfield for tracking found parameters.
+    parameter_words_t no_value_words;   //!< Bitfield for tracking valueless parameters
     output_command_t output_command;    //!< Details about M62-M68 output command to execute if present in block.
     uint32_t arc_turns;                 //
     parameter_words_t g65_words;        //!< Parameter words to pass to G65 macro.
