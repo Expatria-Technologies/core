@@ -220,6 +220,7 @@ FLASHMEM probe_input_t *probe_clone (probe_id_t base_id, probe_id_t probe_id, vo
         return NULL;
 
     memcpy(&probes[n_probes], base_probe, sizeof(probe_t));
+    probes[n_probes].inverted_bit.value = 0; // set by _probe_add(), do not inherit from the base probe
 
     _probe_add(probe_id, input, get_input);
 
