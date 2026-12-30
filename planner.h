@@ -113,7 +113,7 @@ typedef struct plan_block {
     float rate_multiplier;          // Rate multiplier of this block.
 #endif
 #if ENABLE_ACCELERATION_PROFILES
-//    float acceleration_factor;        // Stores the currently used acceleration factor.
+    float acceleration_factor;        // Stores the currently used acceleration factor.
 #endif
 #if PLANNER_ADD_MOTION_MODE
     motion_mode_t motion_mode;
