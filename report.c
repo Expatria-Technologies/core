@@ -800,6 +800,10 @@ FLASHMEM void report_gcode_modes (stream_write_ptr stream_write)
     stream_write(" G40");
 #endif
 
+#if ENABLE_PATH_BLENDING
+    stream_write(gc_state.modal.control == ControlMode_PathBlending ? " G64" : (gc_state.modal.control == ControlMode_ExactStop ? " G61.1" : " G61"));
+#endif
+
 #if COMPATIBILITY_LEVEL < 10
 
     if(gc_state.modal.tool_offset_mode == ToolLengthOffset_Cancel)

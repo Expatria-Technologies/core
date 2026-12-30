@@ -59,6 +59,11 @@ void protocol_auto_cycle_start (void);
 // Block until all buffered steps are executed
 bool protocol_buffer_synchronize (void);
 
+#if ENABLE_PATH_BLENDING
+// Requests plugin to queue any motion it holds back.
+void protocol_motion_flush (motion_flush_t reason);
+#endif
+
 bool protocol_enqueue_realtime_command (uint8_t c);
 bool protocol_enqueue_gcode (char *data);
 void protocol_message (char *message);

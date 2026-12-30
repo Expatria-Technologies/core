@@ -283,6 +283,11 @@
     homing_accel_init();
 #endif
 
+#if ENABLE_PATH_BLENDING
+    extern void path_blending_init (void);
+    path_blending_init();
+#endif
+
 #if MPG_ENABLE > 2
     extern void mpg_init (void);
     mpg_init();

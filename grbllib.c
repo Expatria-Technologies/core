@@ -38,7 +38,7 @@
 #if NGC_EXPRESSIONS_ENABLE
 #include "ngc_expr.h"
 #endif
-#if ENABLE_BACKLASH_COMPENSATION
+#if ENABLE_BACKLASH_COMPENSATION || CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
 #include "motion_control.h"
 #endif
 #ifdef KINEMATICS_API
@@ -87,6 +87,13 @@ DCRAM static struct {
 } tasks;
 #ifdef KINEMATICS_API
 kinematics_t kinematics;
+#endif
+
+#if ENABLE_PATH_BLENDING && !(defined(PLATFORMIO) && defined(ARDUINO))
+__attribute__((weak)) void path_blending_init (void)
+{
+    // NOOP
+}
 #endif
 
 __attribute__((weak)) void board_ports_init (void)
@@ -277,6 +284,10 @@ FLASHMEM int grbl_enter (void)
     grbl.on_get_errors = errors_get_details;
     grbl.on_get_settings = settings_get_details;
     grbl.on_tool_changed = tool_changed;
+#if CUTTER_COMP_ENABLE || ENABLE_PATH_BLENDING
+    grbl.mc_line = mc_line;
+    grbl.mc_arc = mc_arc;
+#endif
 #if NGC_EXPRESSIONS_ENABLE
     grbl.on_process_gcode_comment = ngc_process_comment;
 #endif
