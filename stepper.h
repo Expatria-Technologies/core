@@ -154,6 +154,9 @@ void st_prep_buffer (void);
 // Called by planner_recalculate() when the executing block is updated by the new plan.
 void st_update_plan_block_parameters (bool fast_hold);
 
+// Called by plan_cycle_reinitialize() when blocks already in the planner buffer may have been changed.
+void st_plan_changed (void);
+
 // Called by realtime status reporting if realtime rate reporting is enabled in config.h.
 float st_get_realtime_rate (void);
 
@@ -162,5 +165,9 @@ void stepper_driver_interrupt_handler (void);
 offset_id_t st_get_offset_id (void);
 axes_signals_t st_get_enable_out (void);
 motion_mode_t st_get_motion_mode (void);
+#if ENABLE_BACKLASH_COMPENSATION
+axes_signals_t st_last_dir (void);
+void st_set_backlash_dir (axes_signals_t dir);
+#endif
 
 #endif
