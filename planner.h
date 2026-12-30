@@ -158,7 +158,7 @@ typedef struct {
     char *message;         // Message to be displayed when block is executed.
     volatile output_command_t *output_commands;
 #if ENABLE_ARC_RADIUS_LIMIT
-    float curve_radius;             // Radius of curvature when the motion is a segment of an arc, 0 if not.
+    float curve_speed_sqr;          // Speed limit in (mm/min)^2 when the motion is a segment of an arc, 0 if not.
 #endif
 } plan_line_data_t;
 

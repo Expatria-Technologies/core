@@ -316,8 +316,9 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
 #endif
 
 #if ENABLE_ARC_RADIUS_LIMIT
-        // Radius of curvature of the path, larger than the arc radius when other axes are moving too (helix).
-        float curve_radius = theta_per_segment * radius, travel_sqr = 0.0f;
+        // Speed where the centripetal acceleration reaches the lowest axis limit in the arc plane. The same limit is used for the whole arc
+        // to avoid changing speed along it. The radius of curvature is larger than the arc radius when other axes are moving too (helix).
+        float curve_speed_sqr = theta_per_segment * radius, travel_sqr = 0.0f;
 #if N_AXIS > 3
         idx = N_AXIS;
         do {
@@ -328,7 +329,8 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
 #else
         travel_sqr = linear_per_segment * linear_per_segment;
 #endif
-        curve_radius = radius * (1.0f + travel_sqr / (curve_radius * curve_radius));
+        curve_speed_sqr = min(settings.axis[plane.axis_0].acceleration, settings.axis[plane.axis_1].acceleration) *
+                           radius * (1.0f + travel_sqr / (curve_speed_sqr * curve_speed_sqr));
 #endif
 
     /* Vector rotation by transformation matrix: r is the original vector, r_T is the rotated vector,
@@ -409,12 +411,12 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
                 return status;
 
 #if ENABLE_ARC_RADIUS_LIMIT
-            pl_data->curve_radius = curve_radius; // Known from the second segment on, the first may start at a corner.
+            pl_data->curve_speed_sqr = curve_speed_sqr; // Known from the second segment on, the first may start at a corner.
 #endif
         }
 
 #if ENABLE_ARC_RADIUS_LIMIT
-        pl_data->curve_radius = 0.0f;
+        pl_data->curve_speed_sqr = 0.0f;
 #endif
 
 #if ENABLE_PATH_BLENDING

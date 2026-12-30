@@ -225,7 +225,7 @@ or EMI triggering the related interrupt falsely or too many times.
 #endif
 
 #if !defined ENABLE_ARC_RADIUS_LIMIT || defined __DOXYGEN__
-#define ENABLE_ARC_RADIUS_LIMIT Off // Enable to also limit the junction speed of arc segments to sqrt(acceleration * radius).
+#define ENABLE_ARC_RADIUS_LIMIT Off // Enable to also limit the speed of arcs to sqrt(acceleration * radius).
 #endif
 
 #if !defined ENABLE_ACCELERATION_PROFILES || defined __DOXYGEN__
