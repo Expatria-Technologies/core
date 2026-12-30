@@ -224,6 +224,10 @@ or EMI triggering the related interrupt falsely or too many times.
 #define ENABLE_PATH_BLENDING Off // Enable to allow G61.1 and, when a path blending plugin is present, G64.
 #endif
 
+#if !defined ENABLE_ARC_RADIUS_LIMIT || defined __DOXYGEN__
+#define ENABLE_ARC_RADIUS_LIMIT Off // Enable to also limit the junction speed of arc segments to sqrt(acceleration * radius).
+#endif
+
 #if !defined ENABLE_ACCELERATION_PROFILES || defined __DOXYGEN__
 #define ENABLE_ACCELERATION_PROFILES Off // Enable to allow G-Code changeable acceleration profiles.
 #endif
