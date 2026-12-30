@@ -331,6 +331,9 @@ status_code_t mc_arc (float *target, plan_line_data_t *pl_data, float *position,
 #endif
         curve_speed_sqr = min(settings.axis[plane.axis_0].acceleration, settings.axis[plane.axis_1].acceleration) *
                            radius * (1.0f + travel_sqr / (curve_speed_sqr * curve_speed_sqr));
+  #if ENABLE_ACCELERATION_PROFILES
+        curve_speed_sqr *= pl_data->acceleration_factor; // As the acceleration of the blocks, see plan_buffer_line().
+  #endif
 #endif
 
     /* Vector rotation by transformation matrix: r is the original vector, r_T is the rotated vector,
