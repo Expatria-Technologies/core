@@ -449,15 +449,15 @@ static void state_cycle (uint_fast16_t rt_exec)
     if ((rt_exec & EXEC_TOOL_CHANGE))
         hal.stream.suspend_read(true); // Block reading from input stream until tool change state is acknowledged
 
-    if (rt_exec & EXEC_CYCLE_COMPLETE)
-        state_set(gc_state.flags.tool_change ? STATE_TOOL_CHANGE : STATE_IDLE);
-
     if (rt_exec & (EXEC_MOTION_CANCEL|EXEC_MOTION_CANCEL_FAST)) {
         st_update_plan_block_parameters(!!(rt_exec & EXEC_MOTION_CANCEL_FAST));  // Notify stepper module to recompute for hold deceleration.
         sys.suspend = true;
         sys.step_control.execute_hold = On; // Initiate suspend state with active flag.
         stateHandler = state_await_motion_cancel;
-    }
+        if (rt_exec & EXEC_CYCLE_COMPLETE)  // The motion has already ended, there is no cycle complete event to wait for.
+            stateHandler(EXEC_CYCLE_COMPLETE);
+    } else if (rt_exec & EXEC_CYCLE_COMPLETE)
+        state_set(gc_state.flags.tool_change ? STATE_TOOL_CHANGE : STATE_IDLE);
 
     if ((rt_exec & EXEC_FEED_HOLD))
         state_set(STATE_HOLD);
